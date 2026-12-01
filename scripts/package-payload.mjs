@@ -7,7 +7,7 @@
  * - 没有 stage 时**跳过**（scaffold 阶段没有真实载荷），保留已有 `dsh.version`。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyFlockShim, applySharpShim, applyAttachmentDurabilityPatch, syncOhosPackages } from './lib/payload-shims.mjs';
@@ -58,6 +58,42 @@ try {
   }
 } catch (error) {
   fail(`垫片安装失败：${error instanceof Error ? error.message : String(error)}`);
+}
+
+/**
+ * 把仓库根的 `payload/**`（bootstrap.js、host.js、selfcheck.js、lib、shims、jitless）同步进 HAP 的
+ * `resfile/dsh-payload/`。
+ *
+ * 为什么必须在这里做：设备上 `files/payload/<sha>/` 只有解包出来的 `dsh/`，`bootstrap.js` 与
+ * `shims/` 是**直接从 HAP 资源读**的；而本脚本原来只写 `dsh.tar.gz`，导致改过 `payload/shims/*.js`
+ * 后资源里还是旧版本 —— 实测踩到：`fs.link` 回退改成 copy 后，设备日志仍打 `fallback -> rename`，
+ * 附件上传继续 `ATTACHMENT_WRITE_FAILED`。
+ */
+const SHIM_SRC = join(ROOT, 'payload');
+const PAYLOAD_RESOURCE_ENTRIES = ['bootstrap.js', 'host.js', 'selfcheck.js', 'lib', 'shims', 'jitless'];
+let payloadResourceChanges = 0;
+function syncPayloadResources() {
+  for (const name of PAYLOAD_RESOURCE_ENTRIES) {
+    const from = join(SHIM_SRC, name);
+    if (!existsSync(from)) continue;
+    const to = join(OUT_DIR, name);
+    const before = existsSync(to) && statSync(to).isFile() ? statSync(to) : null;
+    if (before && statSync(from).isFile()) {
+      if (before.size === statSync(from).size && readFileSync(from).equals(readFileSync(to))) continue;
+      copyFileSync(from, to);
+      payloadResourceChanges += 1;
+      continue;
+    }
+    cpSync(from, to, { recursive: true, force: true });
+    payloadResourceChanges += 1;
+  }
+  console.log(`[package-payload] 资源同步：payload/ → resfile/dsh-payload（${payloadResourceChanges} 项更新）`);
+}
+try {
+  mkdirSync(OUT_DIR, { recursive: true });
+  syncPayloadResources();
+} catch (error) {
+  fail(`资源同步失败：${error instanceof Error ? error.message : String(error)}`);
 }
 
 /** 固定 builtAt 用（默认取载荷树最新 mtime，保证重跑同输入同首行）。 */
