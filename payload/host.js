@@ -322,6 +322,74 @@ function carryOverProfile(options) {
   return result;
 }
 
+/**
+ * 修 `<dsh-home>/user-patch.yml`，保证它永远是一份能解析的 YAML 列表。
+ *
+ * 两件事：
+ *   1) 模板里的占位 `[]` 必须独占整份文档。曾有人（本仓库的 speech 修复逻辑）在
+ *      `[]` 后面继续追加 `- id: …`，宿主启动直接报
+ *      `failed to parse overlay …: YAMLException: end of the stream or a document
+ *       separator is expected (3:1)`，连 Host 都起不来（2026-12-01 真机实证）。
+ *   2) 语音输入的识别服务选择要钉在 `ohos-local`：上游
+ *      `dsh-experimental-voice-input-bundle` 把 `defaultProvider` 写成 `sensevoice-local`
+ *      （要 sherpa-onnx 原生库，鸿蒙上永远 failed），用户在界面上改不动
+ *      （settings 会报 "overridden by a home patch"）。home patch 优先级最高，
+ *      写在这里最省事，也不用等 speech 插件启动。
+ *
+ * 幂等：内容已经正确时不写盘。
+ *
+ * @param {string} dshHome
+ * @param {(line: string) => void} log
+ * @returns {{ repaired: boolean, providerPinned: boolean }}
+ */
+function repairUserPatch(dshHome, log) {
+  const result = { repaired: false, providerPinned: false };
+  const file = path.join(dshHome, 'user-patch.yml');
+  let text;
+  try {
+    if (!fs.existsSync(file)) {
+      return result;
+    }
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    log(`user-patch: 读取失败（继续）：${error && error.message ? error.message : String(error)}`);
+    return result;
+  }
+  const lines = text.split(/\r?\n/);
+  const placeholderAt = lines.findIndex((line) => line.trim() === '[]');
+  const hasEntry = lines.some((line) => /^\s*-\s+id:\s*\S+/.test(line));
+  if (placeholderAt >= 0 && hasEntry) {
+    lines.splice(placeholderAt, 1);
+    result.repaired = true;
+  }
+  const pinned = lines.some((line) => /defaultProvider:\s*ohos-local/.test(line));
+  const hasSpeechEntry = lines.some((line) => /^\s*-\s+id:\s*speech-to-text\s*$/.test(line));
+  if (!pinned) {
+    const speechAt = lines.findIndex((line) => /^\s*-\s+id:\s*speech-to-text\s*$/.test(line));
+    if (speechAt >= 0) {
+      // 条目在但没有（或不是）ohos-local：紧跟条目头插/换一行 config。
+      lines.splice(speechAt + 1, 0, '  config:', '    defaultProvider: ohos-local');
+    } else if (hasEntry) {
+      lines.push('- id: speech-to-text', '  config:', '    defaultProvider: ohos-local');
+    } else {
+      // 全空的 patch：直接就是一条。
+      lines.push('- id: speech-to-text', '  config:', '    defaultProvider: ohos-local');
+    }
+    result.providerPinned = true;
+  }
+  const next = lines.join('\n');
+  if (next === text) {
+    return result;
+  }
+  try {
+    fs.writeFileSync(file, next);
+    log(`user-patch: 已修正（repaired=${String(result.repaired)} providerPinned=${String(result.providerPinned)}）`);
+  } catch (error) {
+    log(`user-patch: 写入失败（继续）：${error && error.message ? error.message : String(error)}`);
+  }
+  return result;
+}
+
 async function start(ctx) {
   const { runRoot, version, shims, sqlite, compat, log, writeReady } = ctx;
   const dshHome = process.env.DSH_HOME || path.join(process.env.HOME || '/', 'dsh-home');
@@ -347,6 +415,9 @@ async function start(ctx) {
   configureMarketRuntime({ runRoot, profileDir: projectDir, storeDir, log });
 
   writeReady({ phase: 'starting', sha12: version.sha12, shims: shims.map((s) => s.marker), compat });
+  // 用户 patch 必须在 profile 组合前就合法（它是最高优先级的 overlay），
+  // 顺手把语音识别服务钉在 ohos-local（见 repairUserPatch 的注释）。
+  repairUserPatch(dshHome, log);
 
   if (!fs.existsSync(dshManifest)) {
     writeReady({

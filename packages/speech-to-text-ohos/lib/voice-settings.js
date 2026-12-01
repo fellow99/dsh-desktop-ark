@@ -28,6 +28,7 @@ export const DEFAULT_SETTINGS = {
   pause: 'normal',
   mic: 'auto',
   caption: 'off',
+  duplex: 'off',
   cloud: {
     key: '',
     asrBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
@@ -46,6 +47,8 @@ const PAUSES = ['quick', 'normal', 'patient']
 const MICS = ['auto', 'bluetooth', 'phone']
 /** 实时字幕开关：on 边说边显字（流式识别）/ off 录完再识别。 */
 const CAPTIONS = ['on', 'off']
+/** 全双工开关：on 时点一次「说话」连续听/说直到挂断（朗读时开口可打断）。 */
+const DUPLEXES = ['on', 'off']
 
 /**
  * 运行目录（`<files>/runtime`），与 `runtimeDir()` 一致：`DSH_HOME` 是 `<files>/dsh-home`。
@@ -111,6 +114,7 @@ export function normalizeSettings(raw) {
   const pause = PAUSES.includes(String(input.pause)) ? String(input.pause) : DEFAULT_SETTINGS.pause
   const mic = MICS.includes(String(input.mic)) ? String(input.mic) : DEFAULT_SETTINGS.mic
   const caption = CAPTIONS.includes(String(input.caption)) ? String(input.caption) : DEFAULT_SETTINGS.caption
+  const duplex = DUPLEXES.includes(String(input.duplex)) ? String(input.duplex) : DEFAULT_SETTINGS.duplex
   const asrBase = text(cloudIn.asrBase) || DEFAULT_SETTINGS.cloud.asrBase
   return {
     recognizer,
@@ -118,6 +122,7 @@ export function normalizeSettings(raw) {
     pause,
     mic,
     caption,
+    duplex,
     cloud: {
       key: text(cloudIn.key),
       asrBase,

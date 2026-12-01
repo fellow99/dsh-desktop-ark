@@ -35,6 +35,8 @@ export interface VoiceSettings {
   mic: string;
   /** 实时字幕：on 时边说边显字（流式识别），off 时走原来的「录完再识别」。 */
   caption: string;
+  /** 全双工：on 时点一次「说话」就连续听/说直到挂断，朗读时开口可打断。 */
+  duplex: string;
   cloud: CloudVoiceSettings;
 }
 
@@ -54,6 +56,7 @@ export function defaultVoiceSettings(): VoiceSettings {
     pause: 'normal',
     mic: 'auto',
     caption: 'off',
+    duplex: 'off',
     cloud: cloud
   };
   return settings;
@@ -143,6 +146,10 @@ export function normalizeVoiceSettings(raw: Object | undefined): VoiceSettings {
   if (caption !== 'on' && caption !== 'off') {
     caption = fallback.caption;
   }
+  let duplex: string = pick(source, 'duplex', fallback.duplex);
+  if (duplex !== 'on' && duplex !== 'off') {
+    duplex = fallback.duplex;
+  }
   const asrBase: string = pick(cloudIn, 'asrBase', fallback.cloud.asrBase);
   const cloud: CloudVoiceSettings = {
     key: pick(cloudIn, 'key', fallback.cloud.key),
@@ -158,6 +165,7 @@ export function normalizeVoiceSettings(raw: Object | undefined): VoiceSettings {
     pause: pause,
     mic: mic,
     caption: caption,
+    duplex: duplex,
     cloud: cloud
   };
   return settings;
@@ -261,4 +269,9 @@ export function micLabel(mode: string): string {
 /** 实时字幕的中文标签。 */
 export function captionLabel(mode: string): string {
   return mode === 'on' ? '实时字幕（边说边显字）' : '关闭（录完再识别）';
+}
+
+/** 通话模式的中文标签。 */
+export function duplexLabel(mode: string): string {
+  return mode === 'on' ? '全双工（连续通话）' : '关闭（每句点一次说话）';
 }

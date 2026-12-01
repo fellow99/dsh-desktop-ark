@@ -31,6 +31,11 @@ import { registerRecognizeRoute } from './recognize-route.js'
 import { registerCloudAsrRoute } from './cloud-asr-route.js'
 import { registerCloudTtsRoute } from './cloud-tts-route.js'
 import { registerVoiceSettingsRoute } from './voice-settings.js'
+import { registerHomeCopyRoute } from './home-route.js'
+import { restoreCredentialsFromImport } from './home-route.js'
+import { registerPermProbeRoute } from './perm-route.js'
+import { registerCatalogRoute } from './catalog-route.js'
+import { fixProfileProvider, fixUserPatch } from './profile-patch.js'
 
 /** Cordis 插件名。 */
 export const name = 'speech-to-text-ohos'
@@ -135,6 +140,11 @@ export async function recognize(pcm, language, options = {}) {
  * @param {import('@deepseek-ai/cordis').Context} ctx
  */
 export function apply(ctx) {
+  // 换包名迁移的收尾步骤：凭据文件必须 600，ArkTS 侧改不了权限，这里补一次（幂等）。
+  const credentialsResult = restoreCredentialsFromImport()
+  if (credentialsResult !== 'no-source') {
+    console.info(`[speech-to-text-ohos] credentials from import: ${credentialsResult}`)
+  }
   ctx.effect(() => {
     const unregister = ctx.speechToText.register({
       info: {
@@ -171,6 +181,89 @@ export function apply(ctx) {
   ctx.inject(['webServer', 'connection'], (scoped) => registerCloudAsrRoute(scoped))
   ctx.inject(['webServer', 'connection'], (scoped) => registerCloudTtsRoute(scoped))
   ctx.inject(['webServer', 'connection'], (scoped) => registerVoiceSettingsRoute(scoped))
+  ctx.inject(['webServer', 'connection'], (scoped) => registerHomeCopyRoute(scoped))
+  ctx.inject(['webServer', 'connection'], (scoped) => registerPermProbeRoute(scoped))
+  ctx.inject(['webServer', 'connection'], (scoped) => registerCatalogRoute(scoped))
+
+  // 语音输入插件把「识别服务」选择存在 profile 里（`defaultProvider`）。换包名重装、
+  // 或之前试过 sensevoice（要下模型，鸿蒙上永远 `unprepared`）之后，选择可能仍指着它，
+  // 于是点输入框旁边的麦克风只弹「语音识别尚未就绪」。启动时若选中的服务并不 ready，
+  // 就自动切回本 provider —— 只在对方没准备好时动，不覆盖用户的有效选择。
+  //
+  // 必须重试：宿主刚起来时 `settings` 服务与 profile entry 还没就位，
+  // `configure()` 会抛 `Speech selection requires the settings service and a profile entry`
+  //（2026-12-01 真机 node.log 实证），过几秒再调就正常。
+  ctx.effect(() => {
+    const delays = [3_000, 8_000, 20_000, 45_000]
+    let stopped = false
+    let timer
+    const attempt = (index) => {
+      if (stopped || index >= delays.length) {
+        return
+      }
+      timer = setTimeout(() => {
+        if (stopped) {
+          return
+        }
+        const service = ctx.get('speechToText')
+        if (service === undefined) {
+          attempt(index + 1)
+          return
+        }
+        let snapshot
+        try {
+          snapshot = service.snapshot?.()
+        } catch (error) {
+          console.info(`[speech-to-text-ohos] 读不到识别服务清单: ${String(error?.message ?? error)}`)
+          attempt(index + 1)
+          return
+        }
+        const current = snapshot?.selection?.providerId ?? ''
+        if (current === PROVIDER_ID) {
+          return
+        }
+        const picked = (snapshot?.providers ?? []).find((provider) => provider.id === current)
+        const phase = picked?.preparation?.phase ?? 'missing'
+        if (phase === 'ready' || phase === 'standby') {
+          return
+        }
+        service
+          .configure({ providerId: PROVIDER_ID })
+          .then(() => {
+            // `configure()` 有时返回成功但选择并没有真的变（profile patch 被更高优先级的
+            // patch 压着，见 lib/profile-patch.js 的注释），所以下一轮继续看；到最后一轮
+            // 还不对就直接改 profile 的 `cordis.patch.yml`，下次启动生效。
+            console.info(`[speech-to-text-ohos] 已请求切回 ${PROVIDER_ID}（原 ${current} / ${phase}）`)
+            attempt(index + 1)
+          })
+          .catch((error) => {
+            console.info(`[speech-to-text-ohos] 切换识别服务失败（第 ${index + 1} 次）: ${String(error?.message ?? error)}`)
+            attempt(index + 1)
+          })
+      }, delays[index])
+    }
+    attempt(0)
+    // 最后一轮还没改过来的话，落到文件层修正（见 lib/profile-patch.js）。
+    timer = setTimeout(() => {
+      if (stopped) {
+        return
+      }
+      const service = ctx.get('speechToText')
+      const current = service?.snapshot?.()?.selection?.providerId ?? ''
+      if (current === PROVIDER_ID) {
+        return
+      }
+      const fixed = fixProfileProvider()
+      const userFixed = fixUserPatch()
+      console.info(`[speech-to-text-ohos] profile patch 修正：${JSON.stringify({ fixed, userFixed })}（重启后生效）`)
+    }, 50_000)
+    return () => {
+      stopped = true
+      if (timer !== undefined) {
+        clearTimeout(timer)
+      }
+    }
+  })
 }
 
 /**
