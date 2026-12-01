@@ -547,14 +547,167 @@ export class OhosSubprocessRuntime extends Service {
   }
 
   /**
-   * Terminal allocation is unavailable: HarmonyOS has no PTY.
-   * @returns {Promise<never>}
+   * Terminal allocation backed by the built-in JS shell.
+   *
+   * HarmonyOS has no `/dev/ptmx`, so a real PTY can never be allocated — but the
+   * app already ships a JavaScript shell (`@dsh-ohos/shell/lib/js-shell.js`) that
+   * implements echo/ls/cat/grep/find/cp/mv/rm plus pipes and redirects without any
+   * child process. This method emulates a terminal on top of it: bytes written by
+   * the client are echoed, a line is executed on Enter, and the result is pushed
+   * back on the output stream. What the user sees is a working terminal tab; what
+   * is missing is genuine process control (no foreground group, no signals into a
+   * child, no full-screen TUI), and each of those facts is reported honestly via
+   * `inspectForeground`/`inspectActivity` instead of being faked.
+   *
+   * @param {import('@deepseek-ai/dsh-subprocess').SubprocessTerminalSpawnSpec} spec
+   * @returns {Promise<import('@deepseek-ai/dsh-subprocess').SubprocessTerminalHandle>}
    */
-  async spawnTerminal() {
-    throw new SubprocessUnsupportedError(
-      'subprocess-ohos: spawnTerminal is not supported on HarmonyOS (no /dev/ptmx); use spawn with a pipe-based shell',
-    )
+  async spawnTerminal(spec) {
+    const { PassThrough } = await import('node:stream')
+    const { runJsCommand } = await import('@dsh-ohos/shell/js-shell')
+
+    const output = new PassThrough()
+    let cwd = spec.cwd
+    let line = ''
+    let revision = 0
+    let settled = false
+    let resolveDone
+    const done = new Promise(resolve => {
+      resolveDone = resolve
+    })
+
+    const write = text => {
+      if (settled) return
+      output.write(text)
+    }
+    const prompt = () => {
+      // 只显示最后一段目录名：手机终端很窄，绝对路径会折行把提示符挤散。
+      const leaf = cwd.split('/').filter(part => part !== '').pop() ?? '/'
+      write(`\x1b[36m${leaf}\x1b[0m \x1b[32m$\x1b[0m `)
+    }
+    const close = (exitCode, signal = null) => {
+      if (settled) return
+      settled = true
+      output.end()
+      resolveDone({ exitCode, signal })
+    }
+    const banner = () => {
+      // 纯 ASCII 且短，避免窄终端按列折行把提示词挤乱。
+      write('\x1b[2mjs shell (no pty): ls cd cat grep rm echo, pipes, exit\x1b[0m\r\n')
+      prompt()
+    }
+    banner()
+
+    const execute = async command => {
+      const trimmed = command.trim()
+      if (trimmed === '') {
+        prompt()
+        return
+      }
+      if (trimmed === 'exit' || trimmed === 'logout') {
+        write('\r\n')
+        close(0)
+        return
+      }
+      // `cd` 在进程内直接改工作目录，否则每次命令都在原目录里跑。
+      const cdMatch = /^cd(?:\s+(.*))?$/.exec(trimmed)
+      if (cdMatch !== null) {
+        const target = (cdMatch[1] ?? '').trim().replace(/^['"]|['"]$/g, '')
+        const next = target === '' ? (process.env.HOME ?? cwd) : resolve(cwd, target)
+        try {
+          if (!statSync(next).isDirectory()) {
+            write(`cd: ${target || next}: Not a directory\r\n`)
+          } else {
+            cwd = next
+          }
+        } catch {
+          write(`cd: ${target || next}: No such file or directory\r\n`)
+        }
+        prompt()
+        return
+      }
+      try {
+        const result = await runJsCommand(trimmed, {
+          cwd,
+          env: { ...(spec.env ?? {}), TERM: spec.terminalType },
+          stdin: '',
+        })
+        if (result.stdout !== '') write(result.stdout.replace(/\r?\n/g, '\r\n'))
+        if (result.stderr !== '') write(result.stderr.replace(/\r?\n/g, '\r\n'))
+        if (result.truncated) write('\x1b[2m[输出过长已截断]\x1b[0m\r\n')
+      } catch (error) {
+        write(`\x1b[31m${error?.message ?? String(error)}\x1b[0m\r\n`)
+      }
+      revision += 1
+      prompt()
+    }
+
+    return {
+      pid: process.pid,
+      output,
+      done,
+      /** Feed keystrokes from the client into the emulated line editor. */
+      async write(data) {
+        if (settled) return
+        const text = String(data)
+        for (const ch of text) {
+          if (settled) return
+          if (ch === '\r' || ch === '\n') {
+            write('\r\n')
+            const command = line
+            line = ''
+            await execute(command)
+            continue
+          }
+          if (ch === '\x7f' || ch === '\b') {
+            if (line !== '') {
+              line = line.slice(0, -1)
+              write('\b \b')
+            }
+            continue
+          }
+          if (ch === '\x03') {
+            write('^C\r\n')
+            line = ''
+            prompt()
+            continue
+          }
+          if (ch === '\x04') {
+            write('\r\n')
+            close(0)
+            return
+          }
+          // 方向键/功能键等控制序列没有需要执行的语义，直接丢弃，避免污染行缓冲。
+          if (ch < ' ') continue
+          line += ch
+          write(ch)
+        }
+      },
+      /** No PTY, so there is no size to propagate. */
+      async resize() {},
+      /** No process group exists in this emulation. */
+      async inspectForeground() {
+        return undefined
+      },
+      async inspectActivity() {
+        return { state: 'unknown', revision }
+      },
+      /** SIGINT is the only signal with a meaning here: drop the pending line. */
+      async signalForeground(signal) {
+        if (signal === 'SIGINT' && !settled) {
+          write('^C\r\n')
+          line = ''
+          prompt()
+          revision += 1
+        }
+        return 0
+      },
+      async terminate() {
+        close(null, 'SIGTERM')
+      },
+    }
   }
+
 }
 
 export default OhosSubprocessRuntime

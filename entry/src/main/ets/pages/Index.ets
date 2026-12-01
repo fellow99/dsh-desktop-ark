@@ -1,4 +1,5 @@
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
+import { display } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -6,12 +7,13 @@ import BuildProfile from 'BuildProfile';
 import { Constants } from '../common/Constants';
 import { DshRuntime, LaunchPhase, LaunchSnapshot } from '../app/DshRuntime';
 import { Probe } from '../app/Probe';
-import { HostCapabilities } from '../host/HostCapabilities';
+import { HostCapabilities, PlayResult } from '../host/HostCapabilities';
 import {
   CloudVoiceSettings,
   defaultVoiceSettings,
   deriveTtsBase,
   captionLabel,
+  duplexLabel,
   micLabel,
   pauseLabel,
   pauseSilenceMs,
@@ -21,6 +23,24 @@ import {
   VoiceSettings,
   writeVoiceSettings
 } from '../host/VoiceSettings';
+
+/**
+ * 页面侧外观探针：DSH 客户端把「浅色/深色/跟随系统」解析后写在
+ * `documentElement.dataset.dsThemeSource`（light/dark/system）；
+ * `system` 时再看 `prefers-color-scheme`。返回 `1` = 深色。
+ */
+const THEME_PROBE_SCRIPT: string = `(function() {
+  try {
+    const root = document.documentElement;
+    const pref = String((root.dataset && root.dataset.dsThemeSource) || 'system');
+    if (pref === 'dark') { return '1'; }
+    if (pref === 'light') { return '0'; }
+    const media = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    return media !== null && media.matches ? '1' : '0';
+  } catch (error) {
+    return '0';
+  }
+})()`;
 /** 页面里读回来的会话状态（buildReadScript 的返回结构）。*/
 interface PageReplyState {
   state?: string;
@@ -49,6 +69,32 @@ interface CaptionStopReply {
   sessions?: number;
 }
 
+/** `speech.captionTake` 的返回：这一句的文本（取走后 VAD 从零开始）。*/
+interface CaptionTakeReply {
+  ok?: boolean;
+  text?: string;
+}
+
+/** `speech.captionStart` 的入参：`aec` 为 true 时用通话采集源（系统回声消除）。*/
+interface DuplexStartArgs {
+  aec?: boolean;
+  /** 停顿档（quick/normal/patient），决定能量门多久判「一句说完」。*/
+  pause?: string;
+}
+
+/** 发送结果：`ok` 表示已受理，`baseline`/`items` 用来判断「回复是不是这一轮的」。*/
+interface SendBaseline {
+  ok: boolean;
+  baseline: string;
+  items: number;
+}
+
+/** 等回复期间用户又说了话：`followup` 非空表示有新的一句要追加。*/
+interface ReplyOrFollowup {
+  reply: string;
+  followup: string;
+}
+
 /** `/_ohos/speech/cloud-asr` 的返回结构。*/
 interface CloudRecognizeReply {
   ok?: boolean;
@@ -69,6 +115,8 @@ interface CloudRecognizeError {
 interface CloudTtsState {
   state?: string;
   url?: string;
+  /** 合成好的文件名（`tts-xxxx.wav`），落在 `<files>/runtime/` 下，供宿主直接播放。**/
+  id?: string;
   error?: string;
   /** 失败码（如 speech/no-speakable-text），面板据此决定是报错还是静默跳过。 */
   code?: string;
@@ -137,6 +185,48 @@ struct Index {
   private chromeProbeId: number = 0;
 
   /**
+   * 当前外观是不是深色（跟随 DSH 设置里的「外观：浅色/深色/跟随系统」）。
+   *
+   * 页面自己不去猜系统主题：外观设置属于 DSH 客户端，最终解析结果是
+   * `document.documentElement.dataset.dsThemeSource`（light/dark/system），
+   * 取到 system 时再问一次 `prefers-color-scheme`。原生浮层只消费这个结论，
+   * 所以用户改设置/系统切夜间，通话入口会自动换成深色版图标。
+   */
+  @State darkAppearance: boolean = false;
+  private themeTimer: number = -1;
+  private themeProbeId: number = 0;
+
+  /**
+   * 通话玻璃球的位置（vp，相对右上角锚点的偏移：x 负值往左、y 负值往下）。
+   *
+   * 用户反馈：放在标题栏那一行会压住「对话 / 轨迹 / ⋯」，往输入框里塞又挡发送按钮。
+   * 现在默认落在右上角标题栏下方，并且可以在**上半屏**范围内拖动 ——
+   * 每个人对"碍不碍事"的判断不同，交给手指决定；下沿卡在半屏，不会跑到输入框上。
+   * overlayW/overlayH 由外层容器 onAreaChange 填，用来把球夹在屏幕内。
+   */
+  @State ballOffsetX: number = 0;
+  @State ballOffsetY: number = 0;
+  private ballStartX: number = 0;
+  private ballStartY: number = 0;
+  private ballPlaced: boolean = false;
+  // 手指按下点（px）与诊断计数：真机上 offsetX/offsetY 的正负与单位不可靠，
+  // 用「手指绝对位移」算，另把次数/原始值写进页面便于核对。
+  private ballFingerX: number = 0;
+  private ballFingerY: number = 0;
+  private ballFingerValid: boolean = false;
+  private ballGestureCount: number = 0;
+  private lastRawY: number = 0;
+  private ballDragging: boolean = false;
+  @State overlayW: number = 0;
+  @State overlayH: number = 0;
+  /**
+   * 屏幕尺寸（vp）。onAreaChange 上报的高度偶尔是「内容区」而不是整屏（真机上只有 ~260vp），
+   * 会让球的拖动范围缩到屏幕最上面 1/5；这里用 display 拿一份权威值做兜底。
+   */
+  private screenW: number = 0;
+  private screenH: number = 0;
+
+  /**
    * 语音设置：识别方式（自动/云端/DeepSeek 账号/系统离线）、停顿档位、朗读来源。
    *
    * 数据与 Node 侧 `<files>/runtime/voice-settings.json` 同源 —— 面板保存后，
@@ -149,6 +239,10 @@ struct Index {
   @State vtVoice: string = 'system';
   @State vtMic: string = 'auto';
   @State vtCaption: string = 'off';
+  /** 通话模式：on = 全双工连续通话（麦克风一直开、朗读可被打断）。*/
+  @State vtDuplex: string = 'off';
+  /** 设置里是否开了全双工（面板按钮/提示据此切换文案）。*/
+  @State duplexOn: boolean = false;
   @State vtKey: string = '';
   @State vtAsrBase: string = '';
   @State vtAsrModel: string = '';
@@ -166,6 +260,21 @@ struct Index {
       }
     }
     const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    // 整屏尺寸（vp）：球的可拖动范围要按屏幕算，不能只信 onAreaChange 上报的内容区高度。
+    try {
+      const screen = display.getDefaultDisplaySync();
+      this.screenW = px2vp(screen.width);
+      this.screenH = px2vp(screen.height);
+    } catch (error) {
+      this.screenW = 0;
+      this.screenH = 0;
+    }
+    // 通话模式（全双工）决定面板按钮文案：启动时先读一次，后面保存设置时再更新。
+    try {
+      this.duplexOn = readVoiceSettings(context).duplex === 'on';
+    } catch (error) {
+      this.duplexOn = false;
+    }
     // ArkWeb 会把 127.0.0.1 上的 Cookie 一路攒下来；积累过多后请求头超过 Node 的 16KB 上限，
     // 本地服务直接回 431，页面就停在 arkweb-error 白屏（2026-11-23 真机复现，重启也不恢复）。
     // 本地 DSH 的登录凭据在 URL token 与会话存储里，Cookie 用不上，启动时清一次。
@@ -175,17 +284,20 @@ struct Index {
       hilog.warn(Constants.HILOG_DOMAIN, Constants.HILOG_TAG, 'clearAllCookies 失败：%{public}s',
         error instanceof Error ? error.message : String(error));
     }
-    this.runtime.launch(context, (snapshot: LaunchSnapshot): void => {
-      this.phase = snapshot.phase;
-      this.statusText = snapshot.message;
-      this.detail = snapshot.detail;
-      if (snapshot.url !== '') {
-        this.pendingUrl = snapshot.url;
-        this.showOverlay = false;
-        this.loadPending();
-      } else if (snapshot.phase === LaunchPhase.FAILED) {
-        this.showOverlay = true;
-      }
+    // 首次换包名迁移要先把随包的 dsh-home 解出来，否则宿主会读到半套数据直接启动失败。
+    HostCapabilities.awaitHomeImport(context).then((): void => {
+      this.runtime.launch(context, (snapshot: LaunchSnapshot): void => {
+        this.phase = snapshot.phase;
+        this.statusText = snapshot.message;
+        this.detail = snapshot.detail;
+        if (snapshot.url !== '') {
+          this.pendingUrl = snapshot.url;
+          this.showOverlay = false;
+          this.loadPending();
+        } else if (snapshot.phase === LaunchPhase.FAILED) {
+          this.showOverlay = true;
+        }
+      });
     });
   }
 
@@ -193,6 +305,10 @@ struct Index {
     if (this.chromeTimer !== -1) {
       clearInterval(this.chromeTimer);
       this.chromeTimer = -1;
+    }
+    if (this.themeTimer !== -1) {
+      clearInterval(this.themeTimer);
+      this.themeTimer = -1;
     }
   }
 
@@ -358,6 +474,13 @@ struct Index {
     }
     const session = send || docked || tabs >= 2 || document.querySelector('[class*="flowItem"]') !== null;
     if (!session) { return '0'; }
+    // 会话里点开文档/文件后，主区变成 CodeMirror 编辑器标签，右上角正好是它的工具条
+    // （刷新、自动换行、关闭…）；通话球悬在那上面会盖住按钮，所以编辑器可见时先让开。
+    const editor = document.querySelector('.cm-editor,.cm-scroller,[class*="editorHeader"]');
+    if (editor !== null) {
+      const box = editor.getBoundingClientRect();
+      if (box.width > 0 && box.height > 0) { return '0'; }
+    }
     let node = document.elementFromPoint(vw - 44, 96);
     while (node !== null && node !== document.body) {
       const marker = String(node.className || '') + ' ' +
@@ -406,8 +529,56 @@ struct Index {
     });
   }
 
+  /** 每 1.5 秒看一次 DSH 的外观结论，决定原生浮层用浅色还是深色图标。*/
+  private startThemeWatch(): void {
+    if (this.themeTimer !== -1) {
+      return;
+    }
+    this.themeTimer = setInterval((): void => {
+      this.probeTheme();
+    }, 1500);
+  }
+
+  private probeTheme(): void {
+    const probeId: number = ++this.themeProbeId;
+    this.evalInPage(THEME_PROBE_SCRIPT).then((raw: string) => {
+      if (probeId !== this.themeProbeId) {
+        return;
+      }
+      const dark: boolean = raw.trim() === '1';
+      if (dark !== this.darkAppearance) {
+        this.darkAppearance = dark;
+      }
+    }).catch(() => {
+      // 页面还没就绪：下一轮再试。
+    });
+  }
+
   /**
-   * 把一段文字塞。composer 并点发送。
+   * 把球的位置与可用行程写进页面 `window.__dshBall`，方便用 CDP 核对拖动范围
+   * （真机上 `onAreaChange` 报的内容区高度和整屏高度差很多，看不到数字没法判断）。
+   */
+  private publishBallRange(): void {
+    const baseW: number = Math.max(this.overlayW, this.screenW);
+    const baseH: number = Math.max(this.overlayH, this.screenH);
+    const limitH: number = baseH > 0 ? baseH * 0.62 : 380;
+    const maxY: number = Math.max(120, limitH - 52 - 8);
+    const payload: string = `window.__dshBall=${JSON.stringify({
+      overlayW: Math.round(this.overlayW), overlayH: Math.round(this.overlayH),
+      screenW: Math.round(this.screenW), screenH: Math.round(this.screenH),
+      limitH: Math.round(limitH), maxDown: Math.round(maxY), minUp: -46,
+      ballX: Math.round(this.ballOffsetX), ballY: Math.round(this.ballOffsetY),
+      gestures: this.ballGestureCount, rawY: this.lastRawY,
+      fingerValid: this.ballFingerValid,
+      baseW: Math.round(baseW),
+    })}`;
+    this.evalInPage(payload).catch(() => {
+      // 页面还没就绪：忽略。
+    });
+  }
+
+  /**
+   * 把一段文字塞进 composer 并点发送。
    *
    * `e`document.execCommand('insertText')` 而不是直接改 `innerText`：React 的受控输入只
    * 真实 input 事件后更。state，直接改 DOM 会让发送出去的内容是空的（实测）。
@@ -695,6 +866,13 @@ struct Index {
         continue;
       }
       last = reply;
+      // 必须等这一轮真正结束（页脚 / 花费行出现，读取脚本给出 state=done）才收下正文：
+      // 只看「两次读到一样」会在模型中途停顿 1~2 秒时把半句话当最终回复，朗读就只有半截
+      // （真机反馈 2026-11-25：问一句天气，只念了前 8 秒）。
+      if (parsed.state !== 'done') {
+        candidate = '';
+        continue;
+      }
       if (reply === candidate) {
         return reply;
       }
@@ -717,10 +895,16 @@ struct Index {
     if (this.callState !== 'idle' && this.callState !== 'error' && this.callState !== 'speaking') {
       return;
     }
+    // 全双工优先：一个循环里连续听/说，直到挂断。字幕、半双工都是它之外的降级路径。
+    const early: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const earlySettings: VoiceSettings = readVoiceSettings(early);
+    if (earlySettings.duplex === 'on') {
+      await this.runDuplexCall();
+      return;
+    }
     // 实时字幕模式走另一条采集链路：麦克风一直读、边说边显字，停顿后自动发送。
     // 半双工那条（录完 → 整段识别）在这里直接跳过，两者互斥。
-    const early: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    if (readVoiceSettings(early).caption === 'on') {
+    if (earlySettings.caption === 'on') {
       await this.runLiveCallTurn();
       return;
     }
@@ -856,25 +1040,35 @@ struct Index {
    *
    * `engineNote` 只用于状态行，说明这段文本是云端识别还是离线的。
    */
-  private async finishTurn(turnId: number, context: common.UIAbilityContext, text: string,
-    settings: VoiceSettings, engineNote: string): Promise<void> {
+  /**
+   * 把一句话送进会话并等回复，返回回复正文（失败返回空串并把原因写到面板）。
+   *
+   * 半双工、流式字幕、全双工三条路共用这一段：它们的区别只在「怎么拿到这句话」和
+   * 「怎么把回复念出来」。
+   */
+  /** 发送结果：`ok` 表示已受理，`baseline/baselineItems` 用来判断「回复是不是这一轮的」。*/
+  /** 等回复期间用户又说了话：`followup` 非空表示有新的一句要追加。*/
+
+  /**
+   * 只发不等：把文本送进会话，记下「本轮回复」的基线。
+   */
+  private async sendTextOnly(turnId: number, text: string, engineNote: string): Promise<SendBaseline> {
+    const result: SendBaseline = { ok: false, baseline: '', items: 0 };
     this.callTranscript = text;
     this.callState = 'sending';
     this.callStatus = `正在发送给 DSH…（识别：${engineNote}）`;
     if (!this.liveTurn(turnId)) {
-      return;
+      return result;
     }
     // 发之前记下页面上已有的最后一条回复与条目数，作为「本轮答复是否到了」的基线。
-    let baseline: string = '';
-    let baselineItems: number = 0;
     try {
       const before: string = await this.evalInPage(this.buildReadScript());
       const parsedBefore: PageReplyState = JSON.parse(before) as PageReplyState;
-      baseline = parsedBefore.reply ?? '';
-      baselineItems = parsedBefore.items ?? 0;
+      result.baseline = parsedBefore.reply ?? '';
+      result.items = parsedBefore.items ?? 0;
     } catch (error) {
-      baseline = '';
-      baselineItems = 0;
+      result.baseline = '';
+      result.items = 0;
     }
     let sent: string = '';
     try {
@@ -886,20 +1080,112 @@ struct Index {
     if (sent !== 'sent') {
       this.callState = 'error';
       this.callStatus = `发送失败：${sent}`;
-      return;
+      return result;
+    }
+    result.ok = true;
+    return result;
+  }
+
+  private async sendAndWait(turnId: number, context: common.UIAbilityContext, text: string,
+    engineNote: string): Promise<string> {
+    const sent: SendBaseline = await this.sendTextOnly(turnId, text, engineNote);
+    if (!sent.ok) {
+      return '';
     }
     this.callState = 'waiting';
     this.callStatus = '等待 DSH 回复…';
-    const reply: string = await this.waitForReply(240000, baseline, baselineItems);
+    const reply: string = await this.waitForReply(240000, sent.baseline, sent.items);
     if (!this.liveTurn(turnId)) {
-      return;
+      return '';
     }
     if (reply === '') {
       this.callState = 'error';
       this.callStatus = '没有等到回复（可到会话页查看）';
-      return;
+      return '';
     }
     this.callReply = reply;
+    return reply;
+  }
+
+  /**
+   * 全双工专用：等回复的同时继续盯着麦克风。
+   *
+   * 用户反馈（m16451）：DSH Go 里「停顿后再说」是在同一轮里继续追加，而我们的旧实现一旦
+   * 进入等待模型状态就听不进话。这里每 250ms 看一次字幕快照，用户又说完整一句就立刻返回
+   * `followup`，由调用方立即发出去（DSH 的 `mode=queue` 会排队处理）。
+   */
+  private async waitReplyOrFollowup(turnId: number, baseline: string, items: number,
+    silenceMs: number): Promise<ReplyOrFollowup> {
+    const outcome: ReplyOrFollowup = { reply: '', followup: '' };
+    const deadline: number = Date.now() + 240000;
+    let candidate: string = '';
+    let last: string = '';
+    let live: string = '';
+    while (Date.now() < deadline) {
+      await this.sleep(250);
+      if (!this.liveTurn(turnId)) {
+        return outcome;
+      }
+      // 1) 用户又说了完整一句？立刻交回去先发出去。
+      try {
+        const rawSnap: string = await HostCapabilities.captionSnapshotForCall();
+        const snap: CaptionSnapshot = rawSnap === '' ? {} : (JSON.parse(rawSnap) as CaptionSnapshot);
+        const heard: string = (snap.text ?? '').trim();
+        if (heard !== '') {
+          live = heard;
+          this.callTranscript = heard;
+        }
+        if ((snap.voicedMs ?? 0) >= 400 && (snap.silenceMs ?? 0) >= silenceMs && live.length >= 2) {
+          const tookRaw: string = await HostCapabilities.captionTakeForCall();
+          const took: string = ((JSON.parse(tookRaw) as CaptionTakeReply).text ?? '').trim();
+          if (took !== '') {
+            outcome.followup = took;
+            return outcome;
+          }
+        }
+      } catch (error) {
+        // 字幕快照失败不影响等回复。
+      }
+      // 2) 回复到了？
+      let parsed: PageReplyState | null = null;
+      try {
+        const raw: string = await this.evalInPage(this.buildReadScript());
+        parsed = raw === '' ? null : (JSON.parse(raw) as PageReplyState);
+      } catch (error) {
+        parsed = null;
+      }
+      if (parsed !== null) {
+        const reply: string = parsed.reply ?? '';
+        const got: number = parsed.items ?? 0;
+        if (reply.length > 0 && reply !== baseline && got > items) {
+          last = reply;
+          // 同 `waitForReply`：要等这一轮定型（页脚出现）才收，否则会把半句话念出去。
+          if (parsed.state !== 'done') {
+            candidate = '';
+          } else if (reply === candidate) {
+            outcome.reply = reply;
+            return outcome;
+          } else {
+            candidate = reply;
+          }
+        } else {
+          candidate = '';
+        }
+      }
+      if (live !== '') {
+        this.callStatus = '等 DSH 回复…（你可以接着说，我会追加）';
+      }
+    }
+    outcome.reply = last;
+    return outcome;
+  }
+
+  private async finishTurn(turnId: number, context: common.UIAbilityContext, text: string,
+    settings: VoiceSettings, engineNote: string): Promise<void> {
+    const reply: string = await this.sendAndWait(turnId, context, text, engineNote);
+    if (reply === '') {
+      return;
+    }
     this.callState = 'speaking';
     const speakText: string = reply.length > 1200 ? reply.slice(0, 1200) : reply;
     // 朗读来源由语音设置决定：系统 TTS（离线、立刻出声）或云端合成（阿里云百炼，音色好听但要等）。
@@ -1113,6 +1399,299 @@ struct Index {
   }
 
   /** 云端合成任务（页面里跑异步 fetch，结果落到 `window.__dshTts`）。*/
+  /**
+   * 让页面发起云端合成并等结果，返回落盘文件名（`tts-xxx.wav`），失败返回空串。
+   *
+   * 返回的是**文件名**而不是 URL：全双工里音频由宿主自己播（`speech.playFile`），
+   * 宿主只认沙箱路径，文件就在 `<files>/runtime/` 下。
+   */
+  private async synthCloud(turnId: number, speakable: string): Promise<string> {
+    this.callStatus = '正在合成云端语音…';
+    try {
+      await this.evalInPage(this.buildCloudTtsScript(speakable));
+      let id: string = '';
+      let cloudError: string = '';
+      let cloudCode: string = '';
+      // CosyVoice 合成速度约 8 字/秒（200 字≈25 秒），长回复要分几十秒才回来，等 2 分钟。
+      for (let i = 0; i < 400; i++) {
+        await this.sleep(300);
+        if (!this.liveTurn(turnId)) {
+          return '';
+        }
+        const raw: string = await this.evalInPage(this.buildCloudTtsStateScript());
+        const state: CloudTtsState = raw === '' ? {} : (JSON.parse(raw) as CloudTtsState);
+        if (state.state === 'ready') {
+          id = state.id ?? '';
+          if (id === '') {
+            cloudError = '合成结果没有文件名';
+          }
+          break;
+        }
+        if (state.state === 'error') {
+          cloudError = state.error ?? '未知原因';
+          cloudCode = state.code ?? '';
+          break;
+        }
+        if (i % 10 === 9) {
+          this.callStatus = `正在合成云端语音…（已等 ${Math.round((i + 1) * 0.3)} 秒，长回复会久一点）`;
+        }
+      }
+      if (id !== '') {
+        return id;
+      }
+      if (cloudError !== '') {
+        if (cloudCode === 'speech/no-speakable-text') {
+          this.callCloudNote = '';
+          this.callStatus = '回复里只有表情或符号，跳过朗读';
+        } else {
+          this.callCloudNote = `云端朗读失败：${cloudError}`;
+          this.callStatus = `云端合成失败：${cloudError}，改用手机朗读`;
+        }
+      } else {
+        this.callCloudNote = '云端朗读失败：合成超时（120 秒无结果）';
+        this.callStatus = '云端合成超时，改用手机朗读';
+      }
+    } catch (error) {
+      const failed: BusinessError = error as BusinessError;
+      this.callCloudNote = `云端朗读失败：${failed.message}`;
+      this.callStatus = `云端朗读出错：${failed.message}，改用手机朗读`;
+    }
+    return '';
+  }
+
+  /**
+   * 全双工里的「念回复」：云端合成后用宿主渲染器播，播放期间麦克风不关，用户开口就打断。
+   *
+   * 返回 `barge` 表示被打断（接着听下一句）、`done` 表示念完、`stop` 表示该退出通话。
+   */
+  private async speakReplyDuplex(turnId: number, context: common.UIAbilityContext,
+    text: string, settings: VoiceSettings): Promise<string> {
+    const speakable: string = this.speakableOf(text);
+    if (speakable === '') {
+      this.callStatus = '回复里只有表情或符号，跳过朗读';
+      return 'done';
+    }
+    if (settings.voice === 'cloud') {
+      const id: string = await this.synthCloud(turnId, speakable);
+      if (!this.liveTurn(turnId)) {
+        return 'stop';
+      }
+      if (id !== '') {
+        this.callState = 'speaking';
+        this.callStatus = '正在朗读回复…（直接说话可以打断）';
+        const path: string = `${context.filesDir}/runtime/${id}`;
+        const played: PlayResult = await HostCapabilities.playFileForCall(context, path);
+        if (!this.liveTurn(turnId)) {
+          return 'stop';
+        }
+        if (played.ok === true) {
+          this.callCloudNote = '';
+          return played.bargeIn === true ? 'barge' : 'done';
+        }
+        this.callCloudNote = `云端朗读失败：${played.error ?? '播放失败'}`;
+      }
+      if (!this.liveTurn(turnId)) {
+        return 'stop';
+      }
+    }
+    // 系统 TTS 兜底：引擎自己没法中途掐断，我们靠「边念边听」把它停掉——用户一开口就
+    // 调 stopSpeak（真机反馈「播报时打断不了」主要发生在这一条兜底路径上）。
+    this.callState = 'speaking';
+    this.callStatus = '正在朗读回复…（直接说话可以打断）';
+    const spoken = await HostCapabilities.speakForCall(context, speakable);
+    const waitMs: number = spoken.estimateMs !== undefined ? spoken.estimateMs : 3000;
+    const deadline: number = Date.now() + waitMs + 800;
+    let barged: boolean = false;
+    let baseText: string = '';
+    let firstRound: boolean = true;
+    while (Date.now() < deadline && this.liveTurn(turnId)) {
+      await this.sleep(200);
+      try {
+        const rawSnap: string = await HostCapabilities.captionSnapshotForCall();
+        const snap: CaptionSnapshot = rawSnap === '' ? {} : (JSON.parse(rawSnap) as CaptionSnapshot);
+        const heard: string = (snap.text ?? '').trim();
+        if (firstRound) {
+          baseText = heard;
+          firstRound = false;
+          continue;
+        }
+        // 只有「真的出了新字」才算打断：环境底噪不会让识别引擎产出文本。
+        if (heard.length - baseText.length >= 2) {
+          barged = true;
+          break;
+        }
+      } catch (error) {
+        // 快照失败就当没被打断，按估算时长继续。
+      }
+    }
+    await HostCapabilities.stopSpeakForCall(context);
+    if (!this.liveTurn(turnId)) {
+      return 'stop';
+    }
+    return barged ? 'barge' : 'done';
+  }
+
+  /**
+   * 全双工通话：点一次之后麦克风一直开着，说完一句自动发送、念回复时也能被打断，
+   * 一直循环到用户点「挂断」为止。
+   *
+   * 和「实时字幕」的区别：字幕模式只做一轮（说完就回到 idle 让用户再点），这里是一个
+   * 循环，用户不需要再点按钮——这才是「像打电话一样」。
+   */
+  private async runDuplexCall(): Promise<void> {
+    if (this.callState !== 'idle' && this.callState !== 'error' && this.callState !== 'speaking') {
+      return;
+    }
+    const turnId: number = ++this.callTurnId;
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    await HostCapabilities.stopSpeakForCall(context);
+    if (!this.liveTurn(turnId)) {
+      return;
+    }
+    this.callTranscript = '';
+    this.callReply = '';
+    this.callCloudNote = '';
+    this.callSource = '';
+    const settings: VoiceSettings = readVoiceSettings(context);
+    const silenceMs: number = pauseSilenceMs(settings.pause);
+    try {
+      await this.evalInPage(this.buildBlurScript());
+    } catch (error) {
+      // 收不掉焦点也不影响通话。
+    }
+    this.callState = 'listening';
+    this.callStatus = '正在接通…';
+    // 通话用 AEC 采集源：喇叭里自己的朗读声会被系统抑制，否则打断判定会被自己的声音触发。
+    const startArgs: DuplexStartArgs = { aec: true, pause: settings.pause };
+    const started: string = await HostCapabilities.startCaptionForCall(context, JSON.stringify(startArgs));
+    if (started !== 'ok') {
+      this.callState = 'error';
+      this.callStatus = started === 'mic-denied' ? '没有麦克风权限' : `接通失败：${started}`;
+      return;
+    }
+    this.callStatus = '通话中：直接说话，说完自动发送；朗读时开口可打断';
+    let rounds: number = 0;
+    try {
+      while (this.liveTurn(turnId)) {
+        // 1) 等用户说完一句（说过话 + 静音够久）。等的时候不设上限：通话本来就该一直听着。
+        let ready: boolean = false;
+        let quiet: number = 0;
+        while (this.liveTurn(turnId)) {
+          await this.sleep(200);
+          const raw: string = await HostCapabilities.captionSnapshotForCall();
+          const snap: CaptionSnapshot = raw === '' ? {} : (JSON.parse(raw) as CaptionSnapshot);
+          if (snap.active !== true) {
+            this.callState = 'error';
+            this.callStatus = `通话中断：${snap.error ?? '麦克风已停止'}`;
+            return;
+          }
+          const live: string = (snap.text ?? '').trim();
+          if (live !== '') {
+            this.callTranscript = live;
+          }
+          this.callSource = `通话中 · 峰值 ${snap.peak ?? 0}`;
+          // 必须真的识别出字来才算「说了一句」：只有能量没有文本，多半是远处的背景声。
+          if ((snap.voicedMs ?? 0) >= 400 && (snap.silenceMs ?? 0) >= silenceMs && live.length >= 2) {
+            ready = true;
+            break;
+          }
+          quiet += 200;
+          if (quiet % 10000 === 0) {
+            this.callSource = `通话中 · 等你说话（已 ${Math.round(quiet / 1000)} 秒）`;
+          }
+        }
+        if (!this.liveTurn(turnId) || !ready) {
+          break;
+        }
+        // 2) 取走这一句，让下一句的 VAD 从零开始计。
+        let text: string = '';
+        try {
+          const tookRaw: string = await HostCapabilities.captionTakeForCall();
+          text = ((JSON.parse(tookRaw) as CaptionTakeReply).text ?? '').trim();
+        } catch (error) {
+          text = this.callTranscript.trim();
+        }
+        if (text === '') {
+          continue;
+        }
+        // 3) 发送；等回复期间继续听：用户接着说就立刻追加成下一条（DSH 的 queue 模式排队处理）。
+        rounds += 1;
+        const sent: SendBaseline = await this.sendTextOnly(turnId, text, `通话第 ${rounds} 句`);
+        if (!sent.ok) {
+          this.callState = 'error';
+          if (!this.liveTurn(turnId)) {
+            break;
+          }
+          this.callState = 'listening';
+          this.callStatus = '这句没发出去，接着说下一句';
+          continue;
+        }
+        this.callState = 'waiting';
+        this.callStatus = '等 DSH 回复…（你可以接着说）';
+        let reply: string = '';
+        let appended: number = 0;
+        while (this.liveTurn(turnId)) {
+          const outcome: ReplyOrFollowup = await this.waitReplyOrFollowup(turnId, sent.baseline, sent.items,
+            silenceMs);
+          if (outcome.followup !== '') {
+            // 用户又说了话：立刻作为追加消息发出去，然后继续等这一轮的回复。
+            appended += 1;
+            this.callState = 'sending';
+            this.callStatus = `把你刚说的追加进去（第 ${appended} 次）…`;
+            let extra: string = '';
+            try {
+              extra = await this.sendTurn(outcome.followup);
+            } catch (error) {
+              const failed: BusinessError = error as BusinessError;
+              extra = failed.message;
+            }
+            if (extra !== 'sent') {
+              this.callStatus = `追加失败：${extra}`;
+            }
+            this.callState = 'waiting';
+            continue;
+          }
+          reply = outcome.reply;
+          break;
+        }
+        if (!this.liveTurn(turnId)) {
+          break;
+        }
+        if (reply === '') {
+          // 发送/等待失败：停在这一句，但通话不结束，用户可以再说一次。
+          this.callState = 'error';
+          if (!this.liveTurn(turnId)) {
+            break;
+          }
+          this.callState = 'listening';
+          this.callStatus = '这句没等到回复，接着说下一句';
+          continue;
+        }
+        this.callReply = reply;
+        // 4) 念回复，播放期间还能被打断。
+        const spoke: string = await this.speakReplyDuplex(turnId, context, reply, settings);
+        if (spoke === 'stop') {
+          break;
+        }
+        if (!this.liveTurn(turnId)) {
+          break;
+        }
+        this.callState = 'listening';
+        this.callStatus = spoke === 'barge'
+          ? '好的，你说（刚才那句我不念了）'
+          : '通话中：直接说话，说完自动发送';
+      }
+    } finally {
+      await HostCapabilities.stopCaptionForCall();
+      if (this.liveTurn(turnId)) {
+        this.callState = 'idle';
+        this.callStatus = '通话已结束，点「说话」重新开始';
+      }
+    }
+  }
+
+
+  /** 让页面发起云端合成：结果（url + 文件名）写进 `window.__dshTts`。*/
   private buildCloudTtsScript(text: string): string {
     const payload: string = JSON.stringify(text);
     return `(() => {
@@ -1127,7 +1706,7 @@ struct Index {
           });
           const data = await response.json();
           if (data && data.ok === true && typeof data.url === 'string') {
-            window.__dshTts = { state: 'ready', url: data.url, error: '' };
+            window.__dshTts = { state: 'ready', url: data.url, id: (typeof data.id === 'string' ? data.id : ''), error: '' };
           } else {
             const message = data && data.error && data.error.message ? data.error.message : ('HTTP ' + response.status);
             const code = data && data.error && data.error.code ? data.error.code : '';
@@ -1286,6 +1865,7 @@ struct Index {
         })
         .onPageEnd((): void => {
           this.startChromeWatch();
+          this.startThemeWatch();
           // 只清一次：清掉启动页（boot.html），不打。dsh 前端自身的回退栈。
           if (this.historyCleared) {
             return;
@@ -1343,12 +1923,13 @@ struct Index {
         .backgroundColor('#FFFFFF')
       }
 
-      // 通话入口：悬浮右上角。透明容器只让按钮接收点击，页面其余部分照常响应。
+      // 通话入口：悬浮在输入框上方的空白处，可拖动。透明容器只让按钮接收点击，页面其余部分照常响应。
       if (!this.showOverlay && !this.callVisible && this.callEntryShown) {
         Column() {
           // 透明玻璃球：整个球面（本体渐变 + 左上局部反光斑 + 高光核 + 右下内壁反射 + 描边 + 线条话筒）
           // 都画在 ic_phone_glass.svg 里，避免 ArkUI 各属性叠加时出现灰杠/不透材质。
-          Image($r('app.media.ic_phone_glass'))
+          // 两版随外观切换：浅色底用深线条，深色底用白线条（ic_phone_glass_dark）。
+          Image(this.darkAppearance ? $r('app.media.ic_phone_glass_dark') : $r('app.media.ic_phone_glass'))
             .width(52)
             .height(52)
             .objectFit(ImageFit.Contain)
@@ -1356,17 +1937,65 @@ struct Index {
             .clip(true)
             .borderRadius(26)
             .shadow({ radius: 16, color: '#59000000', offsetX: 0, offsetY: 6 })
+            .offset({ x: this.ballOffsetX, y: this.ballOffsetY })
+            // 拖动用 PanGesture（系统手势识别器）：它一旦认领这次触摸，就会**一直**收到
+            // Move（手指离开球的矩形也不中断），而且每帧给的是相对按下点的总位移，
+            // 比 onTouch 增量累加更跟手、不会因为取整误差漂移。
+            // 注意：ArkUI 里向下拖 offsetY 是正数，所以这里是 ± 双向夹紧。
+            .gesture(
+              PanGesture({ fingers: 1, distance: 5 })
+                .onActionStart((event: GestureEvent): void => {
+                  this.ballStartX = this.ballOffsetX;
+                  this.ballStartY = this.ballOffsetY;
+                  this.ballGestureCount = this.ballGestureCount + 1;
+                  this.lastRawY = 0;
+                  this.publishBallRange();
+                })
+                .onActionUpdate((event: GestureEvent): void => {
+                  const baseW = Math.max(this.overlayW, this.screenW);
+                  const baseH = Math.max(this.overlayH, this.screenH);
+                  const minX = baseW > 0 ? -(baseW - 52 - 8) : -400;
+                  // 下移行程按整屏算：球顶可到屏高 62%（真机 1848px 屏 → 约 411vp）。
+                  const limitH = baseH > 0 ? baseH * 0.62 : 380;
+                  const maxY = Math.max(120, limitH - 52 - 8);
+                  const minY = -46;
+                  // GestureEvent.offsetX/offsetY 本身就是 vp，别再 px2vp ——
+                  // 换算一次就等于把手指位移除以 2.58，球会明显落后于手指（用户反馈「不跟手」）。
+                  this.ballOffsetX = Math.min(0, Math.max(minX, this.ballStartX + event.offsetX));
+                  this.ballOffsetY = Math.min(maxY, Math.max(minY, this.ballStartY + event.offsetY));
+                  this.lastRawY = Math.round(event.offsetY);
+                  this.publishBallRange();
+                })
+                .onActionEnd((): void => {
+                  this.publishBallRange();
+                }),
+            )
           .onClick((): void => {
-            this.callVisible = true;
-            this.callState = 'idle';
-            this.callStatus = '点「说话」，说完自动发送';
+              this.callVisible = true;
+              this.callState = 'idle';
+            // 新装（或清过数据）的应用还没有麦克风授权：打开面板就申请一次，
+            // 让系统弹授权框，而不是等点「说话」时静默失败。
+            this.ensureMicrophonePermission();
+            // 打开面板一律从干净状态开始：上一通电话的「我说/回复/来源」不能带到新会话里
+            // （用户反馈：挂断后开新会话再点图标，还显示着前一会话的字幕）。
+            this.callTranscript = '';
+            this.callReply = '';
+            this.callSource = '';
+            this.callCloudNote = '';
+            this.callStatus = this.duplexOn ? '点「开始通话」，之后一直听着' : '点「说话」，说完自动发送';
           })
         }
         .width('100%')
         .height('100%')
+        // 默认落点：右上角标题栏下方一点（默认位置用户已认可）。
         .padding({ top: 54, left: 16, right: 18 })
         .alignItems(HorizontalAlign.End)
         .justifyContent(FlexAlign.Start)
+        .onAreaChange((_old: Area, now: Area): void => {
+          this.overlayW = Number(now.width);
+          this.overlayH = Number(now.height);
+          this.publishBallRange();
+        })
         .hitTestBehavior(HitTestMode.Transparent)
       }
 
@@ -1451,17 +2080,20 @@ struct Index {
             }
 
             Row({ space: 10 }) {
-              Button(this.callState === 'listening' ? '录音中…'
-                : this.callState === 'speaking' ? '打断并说话' : '说话')
+              Button(this.duplexOn
+                ? (this.callState === 'idle' || this.callState === 'error' ? '开始通话' : '通话中…')
+                : (this.callState === 'listening' ? '录音中…'
+                  : this.callState === 'speaking' ? '打断并说话' : '说话'))
                 .layoutWeight(1)
                 .height(52)
                 .backgroundColor('#0F766E')
                 .fontColor('#FFFFFF')
-                .enabled(this.callState === 'idle' || this.callState === 'error' || this.callState === 'speaking')
+                .enabled(this.callState === 'idle' || this.callState === 'error'
+                  || (!this.duplexOn && this.callState === 'speaking'))
                 .onClick((): void => {
                   this.runCallTurn();
                 })
-              if (this.callState === 'speaking') {
+              if (this.callState === 'speaking' && !this.duplexOn) {
                 Button('停止朗读')
                   .layoutWeight(1)
                   .height(52)
@@ -1489,6 +2121,11 @@ struct Index {
                   this.callVisible = false;
                   this.callState = 'idle';
                   this.callStatus = '点「说话」，说完自动发送';
+                  // 挂断即清空上一通的字幕/回复，避免下个会话打开面板时还是旧内容。
+                  this.callTranscript = '';
+                  this.callReply = '';
+                  this.callSource = '';
+                  this.callCloudNote = '';
                   const context: common.UIAbilityContext =
                     this.getUIContext().getHostContext() as common.UIAbilityContext;
                   HostCapabilities.stopSpeakForCall(context);
@@ -1496,7 +2133,9 @@ struct Index {
             }
             .margin({ top: 4 })
 
-            Text('半双工：说完自动发送；读取回复时可点「停止朗读」或直接「打断并说话」，随时能挂断')
+            Text(this.duplexOn
+              ? '全双工：点「开始通话」就一直听着，说完自动发送；念回复时你一开口它就停下听你说，只有「挂断」才结束'
+              : '半双工：说完自动发送；读取回复时可点「停止朗读」或直接「打断并说话」，随时能挂断')
               .fontSize(11)
               .fontColor('#999999')
               .textAlign(TextAlign.Center)
@@ -1589,6 +2228,20 @@ struct Index {
               }
               .width('100%')
               Text('开启后麦克风一直开着，说话时面板上实时出字，停顿够久自动发送；关闭则是说完再整段识别。')
+                .fontSize(10)
+                .fontColor('#9CA3AF')
+                .width('100%')
+
+              Text('通话模式')
+                .fontSize(12)
+                .fontColor('#6B7280')
+                .width('100%')
+              Flex({ wrap: FlexWrap.Wrap }) {
+                this.chipDuplex('全双工（连续通话）', 'on')
+                this.chipDuplex('关闭（每句点一次说话）', 'off')
+              }
+              .width('100%')
+              Text('全双工：点一次「说话」就一直听着，说完自动发送，念回复时你直接开口它会立刻停下来听你——只有点「挂断」才结束。')
                 .fontSize(10)
                 .fontColor('#9CA3AF')
                 .width('100%')
@@ -1814,6 +2467,21 @@ struct Index {
       })
   }
 
+  /** 通话模式（全双工）开关芯片。*/
+  @Builder
+  chipDuplex(label: string, value: string) {
+    Text(label)
+      .fontSize(12)
+      .fontColor(this.vtDuplex === value ? '#0B2B4A' : '#374151')
+      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      .margin({ right: 6, bottom: 6 })
+      .borderRadius(14)
+      .backgroundColor(this.vtDuplex === value ? '#93C5FD' : '#F1F5F4')
+      .onClick((): void => {
+        this.vtDuplex = value;
+      })
+  }
+
   /** 朗读来源芯片。*/
   @Builder
   chipVoice(label: string, value: string) {
@@ -1884,6 +2552,7 @@ struct Index {
     this.vtVoice = settings.voice;
     this.vtMic = settings.mic;
     this.vtCaption = settings.caption;
+    this.vtDuplex = settings.duplex;
     this.vtKey = settings.cloud.key;
     this.vtAsrBase = settings.cloud.asrBase;
     this.vtAsrModel = settings.cloud.asrModel;
@@ -1935,6 +2604,7 @@ struct Index {
       pause: this.vtPause,
       mic: this.vtMic,
       caption: this.vtCaption,
+      duplex: this.vtDuplex,
       cloud: cloud
     };
     const ok: boolean = writeVoiceSettings(context, settings);
@@ -1942,6 +2612,8 @@ struct Index {
       this.settingsNote = '保存失败：写不进运行目录，检查存储权限';
       return;
     }
+    // 面板按钮/提示跟着「通话模式」切换：全双工时只需要一个「开始通话」，不再每句点一次。
+    this.duplexOn = this.vtDuplex === 'on';
     if (baseMoved) {
       this.vtTtsBase = ttsBase;
     }
@@ -1958,7 +2630,7 @@ struct Index {
     if (voiceWarn) {
       fixes.push('v3.5-flash 只认克隆/设计音色 ID，系统音色请改用 cosyvoice-v3-flash');
     }
-    const base: string = `已保存：识别=${recognizerLabel(this.vtRecognizer)}，麦克风=${micLabel(this.vtMic)}，停顿=${pauseLabel(this.vtPause)}，朗读=${voiceLabel(this.vtVoice)}，字幕=${captionLabel(this.vtCaption)}`;
+    const base: string = `已保存：识别=${recognizerLabel(this.vtRecognizer)}，麦克风=${micLabel(this.vtMic)}，停顿=${pauseLabel(this.vtPause)}，朗读=${voiceLabel(this.vtVoice)}，字幕=${captionLabel(this.vtCaption)}，通话=${duplexLabel(this.vtDuplex)}`;
     this.settingsNote = fixes.length === 0 ? base : `${base}（${fixes.join('；')}）`;
   }
 }

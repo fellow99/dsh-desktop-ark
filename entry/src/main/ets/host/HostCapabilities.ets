@@ -1,4 +1,4 @@
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, zlib } from '@kit.BasicServicesKit';
 import { abilityAccessCtrl, bundleManager, common, PermissionRequestResult, Permissions, Want } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
@@ -10,9 +10,113 @@ import { HostBridge } from '@fellow99/node-bridge';
 import { Constants } from '../common/Constants';
 import { resolve as resolveNodeMode } from '../common/NodeMode';
 
-interface NameArgs {
-  name?: string;
+/** 能量门给出的三种边沿。*/
+export enum CallEdge { None, Start, End }
+
+/**
+ * 通话里「有没有人在说话」的判定（dBFS 能量门）。
+ *
+ * 移植自 DSH Go 的 `CallEnergyGate`（`app/ohos/entry/src/main/ets/plugins/CallEnergyGate.ets`）。
+ * 我们原来用「RMS ≥ max(700, 底噪×3.5)」：真机上 AEC 采集源把底噪压得很低，于是远处的
+ * 背景声（电视、别人说话）也会越线，播报中就成了误打断（用户反馈 2026-11-25）。
+ *
+ * 它的要点：
+ * - 用 dBFS 而不是线性 RMS，门槛随底噪自适应；
+ * - margin 区分场景：播报中 24dB（AEC 生效）/30dB（无 AEC），静默时 15dB；
+ * - 起说门槛还要满足绝对电平（播报中 ≥ -40dBFS、静默 ≥ -50dBFS）；
+ * - 播报开始 400ms 内的能量一律不算（喇叭起播的爆音/串音）；
+ * - 起说要连续 10 帧（播报中，约 200ms）/6 帧（静默）；收尾按停顿档 700/1000/1600ms。
+ */
+export class CallEnergyGate {
+  private floor: number = NaN;
+  private loud: number = 0;
+  private quietMs: number = 0;
+  speaking: boolean = false;
+  private playingSince: number = -1;
+  private hangoverMs: number = 1000;
+  private echoCancelled: boolean;
+
+  constructor(echoCancelled: boolean) {
+    this.echoCancelled = echoCancelled;
+  }
+
+  setPause(pause: string): void {
+    const value: string = pause.toLowerCase();
+    if (value === 'quick') {
+      this.hangoverMs = 700;
+    } else if (value === 'patient') {
+      this.hangoverMs = 1600;
+    } else {
+      this.hangoverMs = 1000;
+    }
+  }
+
+  setPlaying(on: boolean, nowMs: number): void {
+    this.playingSince = on ? (this.playingSince >= 0 ? this.playingSince : nowMs) : -1;
+    if (!on) {
+      this.loud = 0;
+    }
+  }
+
+  reset(): void {
+    this.loud = 0;
+    this.quietMs = 0;
+    this.speaking = false;
+  }
+
+  consume(levelDb: number, nowMs: number): CallEdge {
+    const playing: boolean = this.playingSince >= 0;
+    if (Number.isNaN(this.floor)) {
+      this.floor = Math.min(levelDb, -60);
+    }
+    if (levelDb < this.floor) {
+      this.floor += (levelDb - this.floor) * 0.5;
+    } else if (!this.speaking && !playing) {
+      this.floor += (levelDb - this.floor) * 0.01;
+    }
+    const margin: number = playing ? (this.echoCancelled ? 24 : 30) : 15;
+    const start: number = Math.max(this.floor + margin, playing ? -40 : -50);
+    if (!this.speaking) {
+      if (playing && nowMs - this.playingSince < 400) {
+        this.loud = 0;
+        return CallEdge.None;
+      }
+      this.loud = levelDb >= start ? this.loud + 1 : 0;
+      if (this.loud >= (playing ? 10 : 6)) {
+        this.speaking = true;
+        this.loud = 0;
+        this.quietMs = 0;
+        return CallEdge.Start;
+      }
+      return CallEdge.None;
+    }
+    if (levelDb < start - 6) {
+      this.quietMs += 20;
+      if (this.quietMs >= this.hangoverMs) {
+        this.speaking = false;
+        this.quietMs = 0;
+        return CallEdge.End;
+      }
+    } else {
+      this.quietMs = 0;
+    }
+    return CallEdge.None;
+  }
+
+  static levelOf(frame: Uint8Array): number {
+    const samples: DataView = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    let power: number = 0;
+    for (let i: number = 0; i < frame.byteLength; i += 2) {
+      const value: number = samples.getInt16(i, true);
+      power += value * value;
+    }
+    const rms: number = Math.sqrt(power / (frame.byteLength / 2)) / 32768;
+    return rms <= 1e-5 ? -100 : 20 * Math.log10(rms);
+  }
 }
+
+interface NameArgs {
+  name?: string;}
 
 interface NamesArgs {
   names?: string[];
@@ -57,6 +161,41 @@ interface PickFolderResult {
   cancelled: boolean;
   probes: FolderProbe[];
   error?: string;
+}
+
+/**
+ * `fs.mirror` 入参：`import` 选目录并复制进沙箱；`export` 把副本压成 zip 再让用户挑落点；
+ * `export-file` 只把工作区里的**一个文件**存到用户挑的位置（不想为一张图解压整个 zip 时用）。
+ */
+interface MirrorArgs {
+  action?: string;
+  slug?: string;
+  path?: string;
+  /** `workspace` = 沙箱工作区、`home` = `<files>/dsh-home`；空 = 按 slug 找镜像。 */
+  root?: string;
+}
+
+interface MirrorResult {
+  ok: boolean;
+  cancelled: boolean;
+  action: string;
+  name?: string;
+  dir?: string;
+  files?: number;
+  bytes?: number;
+  sourcePath?: string;
+  zipName?: string;
+  fileName?: string;
+  savedUri?: string;
+  error?: string;
+}
+
+/**
+ * 镜像里的一条文件（`fs.mirror` 的 `files` 动作返回），供「单文件导出」列表渲染。
+ */
+interface MirrorFileEntry {
+  rel: string;
+  bytes: number;
 }
 
 /**
@@ -151,6 +290,50 @@ interface RecordResult {
 interface CaptionStartReply {
   ok?: boolean;
   error?: string;
+}
+
+/** `speech.captionStart` 的入参。 */
+interface CaptionStartArgs {
+  /** true 时用通话采集源（系统 AEC），全双工边放边听要用它。 */
+  aec?: boolean;
+  /** 麦克风策略（预留：bluetooth / phone / auto）。 */
+  mic?: string;
+  /** 停顿档（quick/normal/patient）：传给能量门决定「一句说完」要多长的静音。 */
+  pause?: string;
+}
+
+/** WAV 头解析结果：PCM 数据的位置与格式。 */
+interface WavInfo {
+  dataOffset: number;
+  dataSize: number;
+  sampleRate: number;
+  channels: number;
+  bits: number;
+}
+
+/** `speech.playFile` 的结果。 */
+export interface PlayResult {
+  ok?: boolean;
+  /** 播放期间用户开口了（被打断）。*/
+  bargeIn?: boolean;
+  playedBytes?: number;
+  playedMs?: number;
+  error?: string;
+}
+
+/** `speech.playFile` 入参：本地音频路径 + 打断阈值。 */
+interface PlayFileArgs {
+  path?: string;
+  /** 判定「用户开口」的峰值阈值（0-32767），默认 2600。 */
+  bargeInPeak?: number;
+  /** 峰值要连续超过阈值多久才算打断，默认 160ms。 */
+  bargeInMs?: number;
+}
+
+/** 换包名迁移用：源目录/目标目录（都可以不传，走默认值）。 */
+interface HomeCopyArgs {
+  from?: string;
+  to?: string;
 }
 
 /** `speech.speak` 入参：要朗读的文本与语音参数。 */
@@ -356,6 +539,8 @@ export class HostCapabilities {
     host.register('fs.pickFiles', (args: string): Promise<string> => HostCapabilities.pickFiles(context, args));
     // 目录选择：手机形态能否选中「文档」下的某个文件夹并直接当工作区用，见 pickFolder 注释。
     host.register('fs.pickFolder', (args: string): Promise<string> => HostCapabilities.pickFolder(context, args));
+    // 可写镜像：目录权限拿不到，就复制进沙箱后随便改，导出时压 zip 让用户挑落点。
+    host.register('fs.mirror', (args: string): Promise<string> => HostCapabilities.mirror(context, args));
     // 语音转写：DSH 的 speech provider 把录音写成 PCM 文件，这里交给系统离线识别引擎。
     host.register('speech.recognize', (args: string): Promise<string> => HostCapabilities.recognizeSpeech(context, args));
     host.register('speech.micTest', (args: string): Promise<string> => HostCapabilities.micTest(context, args));
@@ -368,6 +553,13 @@ export class HostCapabilities {
     host.register('speech.captionStart', (args: string): Promise<string> => HostCapabilities.startCaption(context, args));
     host.register('speech.captionStop', (_args: string): Promise<string> => HostCapabilities.stopCaption());
     host.register('speech.captionSnapshot', (_args: string): string => HostCapabilities.captionSnapshot());
+    // 全双工：取走已识别的这句、播放回复音频（播放期间继续听，用户一开口就打断）。
+    host.register('speech.captionTake', (_args: string): string => HostCapabilities.captionTake());
+    host.register('speech.playFile', (args: string): Promise<string> => HostCapabilities.playAudioFile(context, args));
+    // 换包名迁移用：把 dsh-home（会话/凭据）复制到可被 hdc 读出的位置，以及从 /data/local/tmp 回填。
+    host.register('speech.backupHome', (args: string): Promise<string> => HostCapabilities.backupHome(context, args));
+    host.register('speech.restoreHome', (args: string): Promise<string> => HostCapabilities.restoreHome(context, args));
+  host.register('speech.importRawHome', (args: string): Promise<string> => HostCapabilities.importRawHome(context, args));
 
     // 已注册但未实现：显式返回 not-implemented（宪法 C2）。
     HostCapabilities.notImplemented(host, 'fs.saveFile', '导出将在 P2 提供');
@@ -1367,6 +1559,305 @@ export class HostCapabilities {
     return HostCapabilities.stopCaption();
   }
 
+  /** 全双工：取走这一句的文本，并让下一句从零开始计 VAD。*/
+  static async captionTakeForCall(): Promise<string> {
+    return HostCapabilities.captionTake();
+  }
+
+  /** 全双工：播放一段本地 WAV（云端朗读），播放期间继续听，用户开口就打断。*/
+  static async playFileForCall(context: common.UIAbilityContext, path: string,
+    bargeInPeak: number = 2600, bargeInMs: number = 160): Promise<PlayResult> {
+    const raw: string = await HostCapabilities.playAudioFile(context,
+      JSON.stringify({ path: path, bargeInPeak: bargeInPeak, bargeInMs: bargeInMs }));
+    return JSON.parse(raw) as PlayResult;
+  }
+
+  /** 换包名迁移：确保目录存在（递归）。*/
+  private static ensureDir(path: string): void {
+    try {
+      if (fs.accessSync(path)) {
+        return;
+      }
+    } catch (error) {
+      // 不存在就走创建
+    }
+    fs.mkdirSync(path, true);
+  }
+
+  /** 换包名迁移：尽力删掉文件或目录（不存在也算成功）。*/
+  private static removeIfExists(path: string): void {
+    try {
+      if (!fs.accessSync(path)) {
+        return;
+      }
+      const stat: fs.Stat = fs.statSync(path);
+      if (stat.isDirectory()) {
+        fs.rmdirSync(path);
+      } else {
+        fs.unlinkSync(path);
+      }
+    } catch (error) {
+      // 删不掉不影响启动
+    }
+  }
+
+  /** 换包名迁移：递归复制目录，返回 [文件数, 字节数]。*/
+  private static copyTree(from: string, to: string, skip: string[] = []): number[] {
+    HostCapabilities.ensureDir(to);
+    let files: number = 0;
+    let bytes: number = 0;
+    const names: string[] = fs.listFileSync(from);
+    for (let i = 0; i < names.length; i++) {
+      if (skip.indexOf(names[i]) >= 0) {
+        continue;
+      }
+      const src: string = from + '/' + names[i];
+      const dst: string = to + '/' + names[i];
+      const stat: fs.Stat = fs.statSync(src);
+      if (stat.isDirectory()) {
+        const inner: number[] = HostCapabilities.copyTree(src, dst);
+        files += inner[0];
+        bytes += inner[1];
+      } else {
+        fs.copyFileSync(src, dst);
+        files += 1;
+        bytes += stat.size;
+      }
+    }
+    return [files, bytes];
+  }
+
+  /** 换包名迁移：把 dsh-home 复制到文件目录下的 home-backup（shell 可读，便于 hdc 拉走）。*/
+  static async backupHome(context: common.UIAbilityContext, args: string): Promise<string> {
+    const base: string = context.filesDir;
+    let from: string = base + '/dsh-home';
+    let to: string = base + '/home-backup';
+    try {
+      const parsed: HomeCopyArgs = JSON.parse(args.length > 2 ? args : '{}') as HomeCopyArgs;
+      if (parsed.from !== undefined && parsed.from.length > 0) {
+        from = parsed.from;
+      }
+      if (parsed.to !== undefined && parsed.to.length > 0) {
+        to = parsed.to;
+      }
+    } catch (error) {
+      // 用默认路径
+    }
+    try {
+      if (!fs.accessSync(from)) {
+        return JSON.stringify({ ok: false, error: 'no-source:' + from });
+      }
+      const counts: number[] = HostCapabilities.copyTree(from, to);
+      hilog.info(0x0000, 'DSH', 'speech.backupHome 完成 files=%{public}d bytes=%{public}d -> %{public}s',
+        counts[0], counts[1], to);
+      return JSON.stringify({ ok: true, from: from, to: to, files: counts[0], bytes: counts[1] });
+    } catch (error) {
+      const message: string = (error as BusinessError).message;
+      hilog.error(0x0000, 'DSH', 'speech.backupHome 失败：%{public}s', message);
+      return JSON.stringify({ ok: false, error: message });
+    }
+  }
+
+  /** 换包名迁移：把 /data/local/tmp/dsh-home 回填进本 App 的 dsh-home。*/
+  static async restoreHome(context: common.UIAbilityContext, args: string): Promise<string> {
+    const base: string = context.filesDir;
+    let from: string = '/data/local/tmp/dsh-home';
+    let to: string = base + '/dsh-home';
+    try {
+      const parsed: HomeCopyArgs = JSON.parse(args.length > 2 ? args : '{}') as HomeCopyArgs;
+      if (parsed.from !== undefined && parsed.from.length > 0) {
+        from = parsed.from;
+      }
+      if (parsed.to !== undefined && parsed.to.length > 0) {
+        to = parsed.to;
+      }
+    } catch (error) {
+      // 用默认路径
+    }
+    try {
+      if (!fs.accessSync(from)) {
+        return JSON.stringify({ ok: false, error: 'no-source:' + from });
+      }
+      const counts: number[] = HostCapabilities.copyTree(from, to);
+      hilog.info(0x0000, 'DSH', 'speech.restoreHome 完成 files=%{public}d bytes=%{public}d -> %{public}s',
+        counts[0], counts[1], to);
+      return JSON.stringify({ ok: true, from: from, to: to, files: counts[0], bytes: counts[1] });
+    } catch (error) {
+      const message: string = (error as BusinessError).message;
+      hilog.error(0x0000, 'DSH', 'speech.restoreHome 失败：%{public}s', message);
+      return JSON.stringify({ ok: false, error: message });
+    }
+  }
+
+  private static homeImport: Promise<void> | null = null;
+
+  /** 只跑一次的首次迁移；页面在拉起 Node 之前 await 它，避免宿主先读到半套数据。*/
+  /**
+   * 修 `<files>/dsh-home/user-patch.yml`，确保它是一份能解析的 YAML 列表。
+   *
+   * 背景：这份 patch 是宿主最高优先级的 overlay，一旦语法坏了，Host 会直接
+   * `failed to parse overlay … YAMLException: end of the stream or a document
+   * separator is expected`，连页面都起不来（2026-12-01 真机实证：模板里的占位
+   * `[]` 后面被追加了 `- id: …`）。宿主自己修不了，因为它就是在启动时挂掉的，
+   * 所以放在 ArkTS 这一侧、每次启动前跑一次：
+   *   1) 有真实条目时删掉占位的 `[]` 行；
+   *   2) 把语音输入的识别服务钉在 `ohos-local`（上游 bundle 写的是 `sensevoice-local`，
+   *      在鸿蒙上永远 failed，用户界面里也改不动）。
+   *
+   * @param context UIAbility 上下文（用 `filesDir`）
+   */
+  private static repairUserPatch(context: common.UIAbilityContext): void {
+    const file: string = context.filesDir + '/dsh-home/user-patch.yml';
+    let text: string = '';
+    try {
+      if (!fs.accessSync(file)) {
+        return;
+      }
+      text = fs.readTextSync(file);
+    } catch (error) {
+      return;
+    }
+    const lines: string[] = text.split('\n');
+    let hasEntry: boolean = false;
+    let placeholderAt: number = -1;
+    let pinned: boolean = false;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line: string = lines[i];
+      const trimmed: string = line.trim();
+      if (trimmed === '[]') {
+        placeholderAt = i;
+      }
+      if (trimmed.startsWith('- id:')) {
+        hasEntry = true;
+      }
+      if (trimmed === 'defaultProvider: ohos-local') {
+        pinned = true;
+      }
+    }
+    if (!hasEntry) {
+      return;
+    }
+    const next: string[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const trimmed: string = lines[i].trim();
+      if (i === placeholderAt && trimmed === '[]') {
+        continue;
+      }
+      next.push(lines[i]);
+    }
+    if (!pinned) {
+      // 注意：`next` 比原数组少了一行（占位 `[]`），所以要在 `next` 里重算条目位置。
+      let target: number = -1;
+      for (let i = 0; i < next.length; i += 1) {
+        if (next[i].trim() === '- id: speech-to-text') {
+          target = i;
+        }
+      }
+      if (target >= 0) {
+        next.splice(target + 1, 0, '  config:', '    defaultProvider: ohos-local');
+      } else {
+        next.push('- id: speech-to-text', '  config:', '    defaultProvider: ohos-local');
+      }
+    }
+    const body: string = next.join('\n');
+    if (body === text) {
+      return;
+    }
+    try {
+      const handle: fs.File = fs.openSync(file, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      fs.writeSync(handle.fd, body);
+      fs.closeSync(handle);
+      hilog.info(0x0000, 'DSH', 'repairUserPatch 已修正 user-patch.yml（pinned=%{public}s）', String(pinned));
+    } catch (error) {
+      const message: string = error instanceof Error ? error.message : String(error);
+      hilog.warn(0x0000, 'DSH', 'repairUserPatch 写入失败：%{public}s', message);
+    }
+  }
+
+  static awaitHomeImport(context: common.UIAbilityContext): Promise<void> {
+    if (HostCapabilities.homeImport === null) {
+      HostCapabilities.homeImport = HostCapabilities.prepareHomeImport(context);
+    }
+    return HostCapabilities.homeImport;
+  }
+
+  static async prepareHomeImport(context: common.UIAbilityContext): Promise<void> {
+    const base: string = context.filesDir;
+    const marker: string = base + '/tmp/dsh-restored';
+    const zipPath: string = base + '/tmp/import-dsh-home.zip';
+    const outDir: string = base + '/tmp/dsh-import';
+    // 用户 patch 语法坏了宿主会直接起不来，所以每次启动前先修一遍（幂等）。
+    HostCapabilities.repairUserPatch(context);
+    try {
+      const credPath: string = base + '/dsh-home/.credentials.yaml';
+      if (fs.accessSync(credPath)) {
+        const stat: fs.Stat = fs.statSync(credPath);
+        if ((stat.mode & 0o077) !== 0) {
+          // 权限松的凭据会让插件启动直接失败，删掉让载荷侧以 600 重新写回。
+          fs.unlinkSync(credPath);
+          hilog.warn(0x0000, 'DSH', 'prepareHomeImport 移除过宽的 .credentials.yaml（mode=%{public}d）', stat.mode);
+        }
+      }
+    } catch (error) {
+      // 没有凭据文件是正常情况
+    }
+    try {
+      if (fs.accessSync(marker)) {
+        // 已经迁移过：把上一次留下的整包 zip / 解压目录（含旧凭据副本）清掉，免得用户数据留在沙箱里。
+        HostCapabilities.removeIfExists(zipPath);
+        HostCapabilities.removeIfExists(outDir);
+        HostCapabilities.removeIfExists(base + '/tmp/import-dsh-home');
+        return;
+      }
+      const data: Uint8Array = context.resourceManager.getRawFileContentSync('dsh-home.zip');
+      if (data.byteLength === 0) {
+        return;
+      }
+      HostCapabilities.ensureDir(base + '/tmp');
+      const file: fs.File = fs.openSync(zipPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      fs.writeSync(file.fd, data.buffer as ArrayBuffer);
+      fs.closeSync(file);
+      if (fs.accessSync(outDir)) {
+        fs.rmdirSync(outDir);
+      }
+      HostCapabilities.ensureDir(outDir);
+      await zlib.decompressFile(zipPath, outDir);
+      const counts: number[] = HostCapabilities.copyTree(outDir, base + '/dsh-home', ['.credentials.yaml']);
+      const mark: fs.File = fs.openSync(marker, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      fs.writeSync(mark.fd, 'restored');
+      fs.closeSync(mark);
+      hilog.info(0x0000, 'DSH', 'prepareHomeImport 完成 files=%{public}d bytes=%{public}d', counts[0], counts[1]);
+    } catch (error) {
+      const message: string = (error as BusinessError).message;
+      hilog.error(0x0000, 'DSH', 'prepareHomeImport 失败：%{public}s', message);
+    }
+  }
+
+  static async importRawHome(context: common.UIAbilityContext, args: string): Promise<string> {
+    const base: string = context.filesDir;
+    const zipPath: string = base + '/tmp/import-dsh-home.zip';
+    const outDir: string = base + '/tmp/import-dsh-home';
+    try {
+      HostCapabilities.ensureDir(base + '/tmp');
+      const data: Uint8Array = await context.resourceManager.getRawFileContent('dsh-home.zip');
+      const file: fs.File = fs.openSync(zipPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      fs.writeSync(file.fd, data.buffer as ArrayBuffer);
+      fs.closeSync(file);
+      if (fs.accessSync(outDir)) {
+        fs.rmdirSync(outDir);
+      }
+      HostCapabilities.ensureDir(outDir);
+      await zlib.decompressFile(zipPath, outDir);
+      const counts: number[] = HostCapabilities.copyTree(outDir, base + '/dsh-home');
+      hilog.info(0x0000, 'DSH', 'speech.importRawHome 完成 files=%{public}d bytes=%{public}d', counts[0], counts[1]);
+      return JSON.stringify({ ok: true, files: counts[0], bytes: counts[1] });
+    } catch (error) {
+      const message: string = (error as BusinessError).message;
+      hilog.error(0x0000, 'DSH', 'speech.importRawHome 失败：%{public}s', message);
+      return JSON.stringify({ ok: false, error: message });
+    }
+  }
+
   private static async recognizeSpeech(context: common.UIAbilityContext, args: string): Promise<string> {
     let engine: speechRecognizer.SpeechRecognitionEngine | null = null;
     let fd: number = -1;
@@ -1618,12 +2109,31 @@ export class HostCapabilities {
   private static captionSessions: number = 0;
   private static captionError: string = '';
   private static captionNoise: number = 80;
+  /** 通话里的人声判定（dBFS 能量门，移植 DSH Go）。*/
+  private static captionGate: CallEnergyGate = new CallEnergyGate(true);
+  /** 起说次数：播报中它的增长就是「用户插话了」的信号。*/
+  private static captionSpeechStarts: number = 0;
   private static captionTask: Promise<void> | null = null;
+  /** 最近一块音频的峰值/RMS：播放回复时用它判断「用户开口了」（全双工打断）。*/
+  private static captionLastPeak: number = 0;
+  private static captionLastRms: number = 0;
 
   /** 开始流式字幕：开麦克风 + 建引擎，返回 `{ok}`。*/
   static async startCaption(context: common.UIAbilityContext, args: string): Promise<string> {
     if (HostCapabilities.captionActive) {
       return JSON.stringify({ ok: false, error: 'already-running' });
+    }
+    // 全双工要「边放边听」：用通话采集源（系统会给 AEC/降噪），普通听写用识别源。
+    let useCallSource: boolean = false;
+    let pauseMode: string = 'normal';
+    try {
+      const parsed: CaptionStartArgs = JSON.parse(args) as CaptionStartArgs;
+      useCallSource = parsed.aec === true;
+      if (parsed.pause !== undefined) {
+        pauseMode = parsed.pause;
+      }
+    } catch (error) {
+      useCallSource = false;
     }
     const allowed: boolean = await HostCapabilities.ensureMicrophone(context);
     if (!allowed) {
@@ -1639,6 +2149,9 @@ export class HostCapabilities {
     HostCapabilities.captionError = '';
     HostCapabilities.captionNoise = 80;
     HostCapabilities.captionQueue = [];
+    HostCapabilities.captionGate.reset();
+    HostCapabilities.captionGate.setPause(pauseMode);
+    HostCapabilities.captionSpeechStarts = 0;
     try {
       const created: speechRecognizer.SpeechRecognitionEngine = await speechRecognizer.createEngine({
         language: 'zh-CN',
@@ -1654,7 +2167,8 @@ export class HostCapabilities {
           encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
         },
         capturerInfo: {
-          source: audio.SourceType.SOURCE_TYPE_VOICE_RECOGNITION,
+          source: useCallSource ? audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION
+            : audio.SourceType.SOURCE_TYPE_VOICE_RECOGNITION,
           capturerFlags: 0
         }
       });
@@ -1693,14 +2207,22 @@ export class HostCapabilities {
         const chunkMs: number = (view.length / 16000) * 1000;
         const chunkRms: number = Math.sqrt(chunkSquares / view.length);
         HostCapabilities.captionRms = chunkRms;
+        HostCapabilities.captionLastPeak = peak;
+        HostCapabilities.captionLastRms = chunkRms;
         if (peak > HostCapabilities.captionPeak) {
           HostCapabilities.captionPeak = peak;
         }
         if (chunkRms < HostCapabilities.captionNoise) {
           HostCapabilities.captionNoise = HostCapabilities.captionNoise * 0.7 + chunkRms * 0.3;
         }
-        const threshold: number = Math.max(300, HostCapabilities.captionNoise * 3);
-        if (chunkRms >= threshold) {
+        // 人声判定：改用 dBFS 能量门（移植 DSH Go 的 CallEnergyGate）。
+        // 原来的「RMS ≥ max(700, 底噪×3.5)」在播报期间会把远处背景声当人声，误判断开。
+        const edge: CallEdge = HostCapabilities.captionGate.consume(
+          CallEnergyGate.levelOf(new Uint8Array(chunk)), Date.now());
+        if (edge === CallEdge.Start) {
+          HostCapabilities.captionSpeechStarts += 1;
+        }
+        if (HostCapabilities.captionGate.speaking) {
           HostCapabilities.captionVoicedMs += chunkMs;
           HostCapabilities.captionSilenceMs = 0;
         } else {
@@ -1780,6 +2302,199 @@ export class HostCapabilities {
       }
     }
     return JSON.stringify({ ok: true, text: text, sessions: HostCapabilities.captionSessions });
+  }
+
+  /**
+   * 取走当前已识别的文本并把缓冲清零。
+   *
+   * 全双工里每说完一句调一次：下句的 `voicedMs/silenceMs` 必须从零开始计，
+   * 否则上一句的静音累计会把下一句立刻判成「说完了」。
+   */
+  /** 当前累计识别文本的长度（final + interim），用来判断「用户是不是又出字了」。*/
+  static captionTextLength(): number {
+    return HostCapabilities.captionFinalText.length + HostCapabilities.captionInterimText.length;
+  }
+
+  static captionTake(): string {
+    const text: string = (HostCapabilities.captionFinalText + HostCapabilities.captionInterimText).trim();
+    HostCapabilities.captionFinalText = '';
+    HostCapabilities.captionInterimText = '';
+    HostCapabilities.captionVoicedMs = 0;
+    HostCapabilities.captionSilenceMs = 0;
+    HostCapabilities.captionPeak = 0;
+    return JSON.stringify({ ok: true, text: text });
+  }
+
+  /**
+   * 播放一段本地音频（云端 TTS 落盘的 wav），播放期间**继续监听**：
+   * 用户一开口就掐掉播放并返回 `bargeIn = true`。
+   *
+   * 这就是全双工和半双工的分界线：半双工朗读时麦克风是关的（怕把喇叭声录进去），
+   * 这里麦克风一直开着，用「麦克风能量持续超过阈值」判断用户插话，再立刻停播。
+   * 回声抑制靠系统通话采集（`SOURCE_TYPE_VOICE_COMMUNICATION`）+ 能量阈值兜底。
+   */
+  static async playAudioFile(context: common.UIAbilityContext, args: string): Promise<string> {
+    const parsed: PlayFileArgs = JSON.parse(args) as PlayFileArgs;
+    const path: string = parsed.path ?? '';
+    // 旧的峰值阈已不用（打断改由 CallEnergyGate + 识别文本增长判定），保留参数只为兼容调用方。
+    if (path === '') {
+      return JSON.stringify({ ok: false, error: 'no-path' });
+    }
+    let info: WavInfo | null = null;
+    let bytes: Uint8Array = new Uint8Array(0);
+    try {
+      const size: number = fs.statSync(path).size;
+      const buffer: ArrayBuffer = new ArrayBuffer(size);
+      const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      try {
+        fs.readSync(file.fd, buffer);
+      } finally {
+        fs.closeSync(file);
+      }
+      bytes = new Uint8Array(buffer);
+      info = HostCapabilities.wavInfo(bytes);
+    } catch (error) {
+      const failed: BusinessError = error as BusinessError;
+      return JSON.stringify({ ok: false, error: `${failed.code} · ${failed.message}` });
+    }
+    if (info === null) {
+      return JSON.stringify({ ok: false, error: 'not-wav' });
+    }
+    let renderer: audio.AudioRenderer | null = null;
+    let bargeIn: boolean = false;
+    let played: number = 0;
+    const startedAt: number = Date.now();
+    try {
+      const channels: audio.AudioChannel = info.channels === 2 ? audio.AudioChannel.CHANNEL_2 : audio.AudioChannel.CHANNEL_1;
+      const format: audio.AudioSampleFormat = info.bits === 8 ? audio.AudioSampleFormat.SAMPLE_FORMAT_U8
+        : (info.bits === 32 ? audio.AudioSampleFormat.SAMPLE_FORMAT_S32LE : audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE);
+      renderer = await audio.createAudioRenderer({
+        streamInfo: {
+          samplingRate: info.sampleRate,
+          channels: channels,
+          sampleFormat: format,
+          encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
+        },
+        rendererInfo: {
+          usage: audio.StreamUsage.STREAM_USAGE_VOICE_ASSISTANT,
+          rendererFlags: 0
+        }
+      });
+      await renderer.start();
+      HostCapabilities.captionGate.setPlaying(true, Date.now());
+      // 一次写约 80ms 的 PCM：太短会频繁 await，太长则打断响应变慢。
+      const bytesPerSecond: number = info.sampleRate * (info.channels === 2 ? 2 : 1) * (info.bits / 8);
+      const chunkSize: number = Math.max(1024, Math.round(bytesPerSecond * 0.08));
+      let offset: number = info.dataOffset;
+      const end: number = Math.min(info.dataOffset + info.dataSize, bytes.byteLength);
+      // 打断照 DSH Go 的两步法：用户起说先把音量压低（duck），确认识别引擎真的出了新字才停播；
+      // 只是「嗯/对」这类口头语就恢复音量继续念。只看能量会让远处背景声误掐朗读（真机反馈 2026-11-25）。
+      const textAtStart: number = HostCapabilities.captionTextLength();
+      const startsAtStart: number = HostCapabilities.captionSpeechStarts;
+      let ducked: boolean = false;
+      let duckAt: number = 0;
+      while (offset < end) {
+        const to: number = Math.min(offset + chunkSize, end);
+        const piece: ArrayBuffer = new ArrayBuffer(to - offset);
+        new Uint8Array(piece).set(bytes.subarray(offset, to));
+        await renderer.write(piece);
+        offset = to;
+        played += piece.byteLength;
+        if (HostCapabilities.captionActive) {
+          const now: number = Date.now();
+          if (!ducked && HostCapabilities.captionSpeechStarts > startsAtStart) {
+            ducked = true;
+            duckAt = now;
+            try {
+              await renderer.setVolume(0.28);
+            } catch (error) {
+              // 音量接口不可用时只当没压。
+            }
+            HostCapabilities.appLog(context, 'speech.playFile 用户起说，先压低音量');
+          }
+          if (ducked) {
+            const grew: number = HostCapabilities.captionTextLength() - textAtStart;
+            if (grew >= 2 && now - duckAt >= 600) {
+              bargeIn = true;
+              break;
+            }
+            if (now - duckAt >= 2600) {
+              ducked = false;
+              try {
+                await renderer.setVolume(1);
+              } catch (error) {
+                // 同上。
+              }
+              HostCapabilities.appLog(context, 'speech.playFile 只像口头语，恢复音量继续念');
+            }
+          }
+        }
+        HostCapabilities.captionLastPeak = 0;
+      }
+      HostCapabilities.captionGate.setPlaying(false, Date.now());
+    } catch (error) {
+      const failed: BusinessError = error as BusinessError;
+      HostCapabilities.appLog(context, 'speech.playFile 失败：' + failed.code + ' · ' + failed.message);
+      if (renderer !== null) {
+        try {
+          await renderer.stop();
+          renderer.release();
+        } catch (error2) {
+          // 已经释放。
+        }
+      }
+      return JSON.stringify({ ok: false, error: `${failed.code} · ${failed.message}` });
+    }
+    try {
+      await renderer.stop();
+      renderer.release();
+    } catch (error) {
+      // 打断时渲染器可能已经停了。
+    }
+    HostCapabilities.appLog(context,
+      `speech.playFile 结束 played=${played}B bargeIn=${bargeIn} 用时=${Date.now() - startedAt}ms`);
+    return JSON.stringify({
+      ok: true,
+      bargeIn: bargeIn,
+      playedBytes: played,
+      playedMs: Date.now() - startedAt
+    });
+  }
+
+  /** 从 WAV 头里读出 PCM 的位置与格式（云端 TTS 回来的都是标准 RIFF/WAVE）。*/
+  private static wavInfo(bytes: Uint8Array): WavInfo | null {
+    if (bytes.byteLength < 44) {
+      return null;
+    }
+    const tag: string = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+    if (tag !== 'RIFF') {
+      return null;
+    }
+    let offset: number = 12;
+    let sampleRate: number = 24000;
+    let channels: number = 1;
+    let bits: number = 16;
+    while (offset + 8 <= bytes.byteLength) {
+      const id: string = String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+      const size: number = bytes[offset + 4] | (bytes[offset + 5] << 8) | (bytes[offset + 6] << 16) | (bytes[offset + 7] << 24);
+      const body: number = offset + 8;
+      if (id === 'fmt ') {
+        channels = bytes[body + 2] | (bytes[body + 3] << 8);
+        sampleRate = bytes[body + 4] | (bytes[body + 5] << 8) | (bytes[body + 6] << 16) | (bytes[body + 7] << 24);
+        bits = bytes[body + 14] | (bytes[body + 15] << 8);
+      } else if (id === 'data') {
+        const info: WavInfo = {
+          dataOffset: body,
+          dataSize: size,
+          sampleRate: sampleRate,
+          channels: channels,
+          bits: bits
+        };
+        return info;
+      }
+      offset = body + size + (size % 2);
+    }
+    return null;
   }
 
   /**
@@ -2202,6 +2917,413 @@ export class HostCapabilities {
       probe.pathError = (probe.pathError ?? '') + ' | list: ' + (error instanceof Error ? error.message : String(error));
     }
     return probe;
+  }
+
+  /**
+   * 可写镜像（`fs.mirror`）。
+   *
+   * 手机形态下「文档/下载」目录权限是平台白名单发放，第三方应用申请不到（实测
+   * `requestPermissionsFromUser` 回 `authResults=[2,2]`、`readdir` 一律 `EPERM`，见
+   * docs/ACL配置.md §9）。系统目录选择器能用，但它给的是**只读**授予，写回同样 EPERM。
+   *
+   * 所以宿主的出路是「复制」而不是「挂载」：
+   * - `action: 'import'`：选一个文件夹 → 递归复制进 `<workspace>/mirrors/<名字>-<时间戳>`，
+   *   副本在应用沙箱里，Node 侧读写无任何限制；
+   * - `action: 'export'`：把副本压成 zip，再用系统保存器让用户挑一个落点写出去。
+   *
+   * 用户感知是「镜像」：进 DSH 随便改，改完导出成 zip 再从文件管理解压回原目录。
+   */
+  private static async mirror(context: common.UIAbilityContext, args: string): Promise<string> {
+    let parsed: MirrorArgs = {};
+    try {
+      parsed = JSON.parse(args) as MirrorArgs;
+    } catch (error) {
+      parsed = {};
+    }
+    if (parsed.action === 'export') {
+      return HostCapabilities.mirrorExport(context, parsed.slug ?? '');
+    }
+    if (parsed.action === 'export-file') {
+      return HostCapabilities.mirrorExportFile(context, parsed.path ?? '', parsed.root ?? '');
+    }
+    if (parsed.action === 'files') {
+      return HostCapabilities.mirrorFiles(context, parsed.slug ?? '', parsed.root ?? '');
+    }
+    if (parsed.action === 'list') {
+      return HostCapabilities.mirrorList(context);
+    }
+    if (parsed.action === 'remove') {
+      return HostCapabilities.mirrorRemove(context, parsed.slug ?? '');
+    }
+    return HostCapabilities.mirrorImport(context);
+  }
+
+  /**
+   * 废弃一个镜像（`fs.mirror` 的 `remove` 动作）：删掉沙箱副本目录，顺带清掉它的导出 zip。
+   *
+   * 为什么需要：镜像是整个目录的副本（一个 Download 镜像可能几百 MB 到几个 GB），而面板里
+   * 原本只提供「镜像 / 导出」，删不掉就只能去终端 `rm`；手机上终端对普通用户不可见。
+   */
+  private static mirrorRemove(context: common.UIAbilityContext, slug: string): string {
+    if (slug === '' || slug.includes('/') || slug.includes('..')) {
+      return JSON.stringify({ ok: false, action: 'remove', slug: slug, error: 'bad-slug' });
+    }
+    const base: string = Constants.workspaceRoot(context);
+    const dir: string = base + '/mirrors/' + slug;
+    try {
+      if (!fs.accessSync(dir)) {
+        return JSON.stringify({ ok: false, action: 'remove', slug: slug, error: 'no-such-mirror' });
+      }
+      fs.rmdirSync(dir);
+      const zip: string = base + '/exports/' + slug + '.zip';
+      try {
+        if (fs.accessSync(zip)) {
+          fs.unlinkSync(zip);
+        }
+      } catch (error) {
+        // 导出 zip 可能已被系统保存器挪走或被用户删掉，删不掉不影响镜像本身。
+      }
+      HostCapabilities.log('fs.mirror：已废弃镜像 ' + dir);
+      return JSON.stringify({ ok: true, action: 'remove', slug: slug, dir: dir });
+    } catch (error) {
+      return HostCapabilities.internal('fs.mirror.remove', error);
+    }
+  }
+
+  /**
+   * 列出已有镜像（`fs.mirror` 的 `list` 动作）。
+   *
+   * 为什么需要：面板是网页模态，换工作区会重载页面，内存里的镜像状态随之消失，
+   * 「导出 zip」就会因为 `mirror === null` 一直是灰的。改从磁盘清单恢复，
+   * 用户上次镜像过什么，重开面板就还在。
+   */
+  private static mirrorList(context: common.UIAbilityContext): string {
+    const mirrors: string = Constants.workspaceRoot(context) + '/mirrors';
+    interface MirrorEntry {
+      slug: string;
+      dir: string;
+      name: string;
+      files: number;
+      bytes: number;
+      importedAt: number;
+    }
+    const entries: MirrorEntry[] = [];
+    try {
+      if (!fs.accessSync(mirrors)) {
+        return JSON.stringify({ ok: true, mirrors: entries });
+      }
+      const names: string[] = fs.listFileSync(mirrors);
+      for (let i = 0; i < names.length; i++) {
+        const dir: string = mirrors + '/' + names[i];
+        const manifest: string = dir + '/.mirror.json';
+        const entry: MirrorEntry = { slug: names[i], dir: dir, name: names[i], files: 0, bytes: 0, importedAt: 0 };
+        try {
+          if (fs.accessSync(manifest)) {
+            const text: string = fs.readTextSync(manifest);
+            const parsed: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
+            const name: Object | undefined = parsed.name;
+            if (typeof name === 'string') {
+              entry.name = name;
+            }
+            const files: Object | undefined = parsed.files;
+            if (typeof files === 'number') {
+              entry.files = files;
+            }
+            const bytes: Object | undefined = parsed.bytes;
+            if (typeof bytes === 'number') {
+              entry.bytes = bytes;
+            }
+            const importedAt: Object | undefined = parsed.importedAt;
+            if (typeof importedAt === 'number') {
+              entry.importedAt = importedAt;
+            }
+          }
+        } catch (error) {
+          // 清单坏了不影响副本本身，按「名字 + 0 文件」列出即可。
+        }
+        entries.push(entry);
+      }
+    } catch (error) {
+      return HostCapabilities.internal('fs.mirror.list', error);
+    }
+    entries.sort((a: MirrorEntry, b: MirrorEntry): number => b.importedAt - a.importedAt);
+    return JSON.stringify({ ok: true, mirrors: entries });
+  }
+
+  private static async mirrorImport(context: common.UIAbilityContext): Promise<string> {
+    try {
+      const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+      options.maxSelectNumber = 1;
+      options.selectMode = picker.DocumentSelectMode.FOLDER;
+      const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
+      HostCapabilities.log('fs.mirror：打开目录选择器（镜像成可写工作区）');
+      const uris: string[] = await documentPicker.select(options);
+      if (uris.length === 0) {
+        const cancelled: MirrorResult = { ok: true, cancelled: true, action: 'import' };
+        return JSON.stringify(cancelled);
+      }
+      const uri: string = uris[0];
+      const mapped: string = HostCapabilities.uriToPath(uri);
+      const base: string = Constants.workspaceRoot(context);
+      const mirrors: string = base + '/mirrors';
+      HostCapabilities.ensureDir(mirrors);
+      const folder: string = HostCapabilities.baseName(mapped);
+      const slug: string = HostCapabilities.safeName(folder) + '-' + Date.now().toString();
+      const dir: string = mirrors + '/' + slug;
+      HostCapabilities.ensureDir(dir);
+      const counts: number[] = HostCapabilities.copyTree(mapped, dir);
+      // 清单落在副本里，导出时用它说明「这份副本是从哪里来的」。
+      const manifest: string = JSON.stringify({
+        sourceUri: uri,
+        sourcePath: mapped,
+        name: folder,
+        files: counts[0],
+        bytes: counts[1],
+        importedAt: Date.now()
+      });
+      const handle: fs.File = fs.openSync(
+        dir + '/.mirror.json',
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC
+      );
+      try {
+        fs.writeSync(handle.fd, manifest);
+      } finally {
+        fs.closeSync(handle);
+      }
+      HostCapabilities.log('fs.mirror：镜像完成 ' + counts[0] + ' 个文件 / ' + counts[1] + ' B -> ' + dir);
+      const result: MirrorResult = {
+        ok: true,
+        cancelled: false,
+        action: 'import',
+        name: slug,
+        dir: dir,
+        files: counts[0],
+        bytes: counts[1],
+        sourcePath: mapped
+      };
+      return JSON.stringify(result);
+    } catch (error) {
+      const message: string = error instanceof Error ? error.message : String(error);
+      const code: number = (error as BusinessError).code;
+      if (code === 13900020 || code === 13900042 || message.indexOf('cancel') >= 0 || message.indexOf('Cancel') >= 0) {
+        HostCapabilities.log('fs.mirror：用户取消');
+        const cancelled: MirrorResult = { ok: true, cancelled: true, action: 'import' };
+        return JSON.stringify(cancelled);
+      }
+      return HostCapabilities.internal('fs.mirror.import', error);
+    }
+  }
+
+  private static async mirrorExport(context: common.UIAbilityContext, slug: string): Promise<string> {
+    try {
+      if (slug === '' || slug.indexOf('/') >= 0 || slug.indexOf('..') >= 0) {
+        const bad: MirrorResult = { ok: false, cancelled: false, action: 'export', error: 'bad-slug' };
+        return JSON.stringify(bad);
+      }
+      const base: string = Constants.workspaceRoot(context);
+      const dir: string = base + '/mirrors/' + slug;
+      if (!fs.accessSync(dir)) {
+        const missing: MirrorResult = { ok: false, cancelled: false, action: 'export', error: 'no-such-mirror' };
+        return JSON.stringify(missing);
+      }
+      const exportsDir: string = base + '/exports';
+      HostCapabilities.ensureDir(exportsDir);
+      const zipName: string = slug + '.zip';
+      const zipPath: string = exportsDir + '/' + zipName;
+      HostCapabilities.removeIfExists(zipPath);
+      HostCapabilities.log('fs.mirror：压缩 ' + dir);
+      const options: zlib.Options = {};
+      await zlib.compressFile(dir, zipPath, options);
+      const zipStat: fs.Stat = fs.statSync(zipPath);
+      const saveOptions: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      saveOptions.newFileNames = [zipName];
+      const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
+      const uris: string[] = await documentPicker.save(saveOptions);
+      if (uris.length === 0) {
+        const cancelled: MirrorResult = {
+          ok: true,
+          cancelled: true,
+          action: 'export',
+          zipName: zipName,
+          dir: dir,
+          bytes: zipStat.size
+        };
+        return JSON.stringify(cancelled);
+      }
+      const target: string = uris[0];
+      const out: fs.File = fs.openSync(target, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      const source: fs.File = fs.openSync(zipPath, fs.OpenMode.READ_ONLY);
+      try {
+        fs.copyFileSync(source.fd, out.fd);
+      } finally {
+        fs.closeSync(source);
+        fs.closeSync(out);
+      }
+      HostCapabilities.log('fs.mirror：导出 ' + target + '（' + zipStat.size + ' B）');
+      const result: MirrorResult = {
+        ok: true,
+        cancelled: false,
+        action: 'export',
+        zipName: zipName,
+        savedUri: target,
+        dir: dir,
+        bytes: zipStat.size
+      };
+      return JSON.stringify(result);
+    } catch (error) {
+      return HostCapabilities.internal('fs.mirror.export', error);
+    }
+  }
+
+  /**
+   * 把工作区里的**一个文件**导出到用户挑的位置（`fs.mirror` 的 `export-file` 动作）。
+   *
+   * 为什么需要：镜像解决的是「整目录搬进沙箱」，而日常更常见的动作是改完一个文件就想拿出来；
+   * 为它整目录压 zip 再解压太重，所以给单文件一条最短路径——选落点、复制字节、回显 URI。
+   */
+  private static async mirrorExportFile(context: common.UIAbilityContext, rawPath: string,
+    root: string = ''): Promise<string> {
+    try {
+      // `root`：`workspace` = 沙箱工作区（默认）、`home` = 会话数据目录 `<files>/dsh-home`。
+      // 会话里编辑的文件可能落在任一处（取决于该会话的 cwd），所以导出入口按根分开。
+      const base: string = root === 'home' ? context.filesDir + '/dsh-home' : Constants.workspaceRoot(context);
+      const resolved: string = rawPath.indexOf('/') === 0 ? rawPath : base + '/' + rawPath;
+      if (rawPath === '' || resolved.indexOf(base + '/') !== 0 || rawPath.indexOf('..') >= 0) {
+        const bad: MirrorResult = { ok: false, cancelled: false, action: 'export-file', error: 'outside-workspace' };
+        return JSON.stringify(bad);
+      }
+      if (!fs.accessSync(resolved)) {
+        const missing: MirrorResult = { ok: false, cancelled: false, action: 'export-file', error: 'no-such-file' };
+        return JSON.stringify(missing);
+      }
+      const stat: fs.Stat = fs.statSync(resolved);
+      if (stat.isDirectory()) {
+        const dirResult: MirrorResult = { ok: false, cancelled: false, action: 'export-file', error: 'is-a-directory' };
+        return JSON.stringify(dirResult);
+      }
+      const fileName: string = HostCapabilities.safeName(HostCapabilities.baseName(resolved));
+      const saveOptions: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      saveOptions.newFileNames = [fileName];
+      const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
+      const uris: string[] = await documentPicker.save(saveOptions);
+      if (uris.length === 0) {
+        const cancelled: MirrorResult = {
+          ok: true,
+          cancelled: true,
+          action: 'export-file',
+          fileName: fileName,
+          sourcePath: resolved,
+          bytes: stat.size
+        };
+        return JSON.stringify(cancelled);
+      }
+      const target: string = uris[0];
+      const out: fs.File = fs.openSync(target, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      const source: fs.File = fs.openSync(resolved, fs.OpenMode.READ_ONLY);
+      try {
+        fs.copyFileSync(source.fd, out.fd);
+      } finally {
+        fs.closeSync(source);
+        fs.closeSync(out);
+      }
+      HostCapabilities.log('fs.mirror：单文件导出 ' + resolved + ' -> ' + target + '（' + stat.size + ' B）');
+      const result: MirrorResult = {
+        ok: true,
+        cancelled: false,
+        action: 'export-file',
+        fileName: fileName,
+        savedUri: target,
+        sourcePath: resolved,
+        bytes: stat.size
+      };
+      return JSON.stringify(result);
+    } catch (error) {
+      return HostCapabilities.internal('fs.mirror.exportFile', error);
+    }
+  }
+
+  /**
+   * 列出镜像里的**文件**（`fs.mirror` 的 `files` 动作），给「单文件导出」列表用。
+   *
+   * 为什么单独一条：`/list` 只返回可进入的子目录（工作区选择器需要那个口径），
+   * 而导出要的是一份「哪个文件可以另存」的扁平静态清单。
+   */
+  private static mirrorFiles(context: common.UIAbilityContext, slug: string, root: string = ''): string {
+    try {
+      // `root='workspace'` 列整个沙箱工作区、`root='home'` 列会话数据目录
+      // （会话里编辑的文件常常落在后者，因为该会话的 cwd 是 dsh-home）。
+      if (root === 'workspace' || root === 'home') {
+        const base: string = root === 'home' ? context.filesDir + '/dsh-home' : Constants.workspaceRoot(context);
+        if (!fs.accessSync(base)) {
+          const missing: MirrorResult = { ok: false, cancelled: false, action: 'files', error: 'no-such-root' };
+          return JSON.stringify(missing);
+        }
+        const rootFiles: MirrorFileEntry[] = [];
+        HostCapabilities.collectFiles(base, '', rootFiles, 400);
+        // 登录凭据与网关 key 不列出来（导出会把 token 明文写到手机上）。
+        const allowed: MirrorFileEntry[] = [];
+        for (let i = 0; i < rootFiles.length; i++) {
+          const rel: string = rootFiles[i].rel;
+          if (rel === '.credentials.yaml' || rel === 'openai-gateway/api-key') {
+            continue;
+          }
+          allowed.push(rootFiles[i]);
+        }
+        return JSON.stringify({ ok: true, cancelled: false, action: 'files', root: root, dir: base, files: allowed });
+      }
+      if (slug === '' || slug.indexOf('/') >= 0 || slug.indexOf('..') >= 0) {
+        const bad: MirrorResult = { ok: false, cancelled: false, action: 'files', error: 'bad-slug' };
+        return JSON.stringify(bad);
+      }
+      const dir: string = Constants.workspaceRoot(context) + '/mirrors/' + slug;
+      if (!fs.accessSync(dir)) {
+        const missing: MirrorResult = { ok: false, cancelled: false, action: 'files', error: 'no-such-mirror' };
+        return JSON.stringify(missing);
+      }
+      const files: MirrorFileEntry[] = [];
+      HostCapabilities.collectFiles(dir, '', files, 400);
+      return JSON.stringify({ ok: true, cancelled: false, action: 'files', slug: slug, dir: dir, files: files });
+    } catch (error) {
+      return HostCapabilities.internal('fs.mirror.files', error);
+    }
+  }
+
+  /** 递归收集文件名（相对 `prefix`），最多 `limit` 条，避免超大镜像撑爆响应。 */
+  private static collectFiles(root: string, prefix: string, out: MirrorFileEntry[], limit: number): void {
+    if (out.length >= limit) {
+      return;
+    }
+    const dir: string = prefix === '' ? root : root + '/' + prefix;
+    const names: string[] = fs.listFileSync(dir);
+    names.sort();
+    for (let i = 0; i < names.length; i++) {
+      if (out.length >= limit) {
+        break;
+      }
+      const rel: string = prefix === '' ? names[i] : prefix + '/' + names[i];
+      const stat: fs.Stat = fs.statSync(dir + '/' + names[i]);
+      if (stat.isDirectory()) {
+        HostCapabilities.collectFiles(root, rel, out, limit);
+      } else {
+        out.push({ rel: rel, bytes: stat.size });
+      }
+    }
+  }
+
+  /** 目录名 → 安全的 slug（保留中文与常见字符，只清掉路径分隔符与空白）。 */
+  private static safeName(name: string): string {    let out: string = '';
+    for (let i = 0; i < name.length; i++) {
+      const ch: string = name.charAt(i);
+      if (ch === '/' || ch === '\\' || ch === ' ' || ch === ':' || ch === '*' || ch === '?' || ch === '"' || ch === '<' || ch === '>' || ch === '|') {
+        out += '_';
+      } else {
+        out += ch;
+      }
+    }
+    if (out === '') {
+      out = 'folder';
+    }
+    return out.length > 40 ? out.substring(0, 40) : out;
   }
 
   /** `file://docs/storage/Users/currentUser/Documents/x` → `/storage/Users/currentUser/Documents/x`。 */
