@@ -13,8 +13,19 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
-/** @type {Array<{ id: string, name: string, path: string, kind: 'granted', readOnly: true }>} */
+/** @type {Array<{ id: string, name: string, path: string, kind: 'granted', readOnly: boolean }>} */
 const grantedRoots = []
+
+/**
+ * 沙箱镜像目录（`<files>/workspace/mirrors/<slug>`）是「镜像文件夹（可写）」拷进我们**自己沙箱**的
+ * 副本，天然可写；把它登记成 `readOnly: true` 会让 DSH 把整个工作区当只读 —— 实测踩到：
+ * 镜像里改文件全部写不进去，用户看到的还是原文件。
+ * @param {string} path
+ * @returns {boolean}
+ */
+function isSandboxMirror(path) {
+  return String(path).replace(/\\/g, '/').includes('/workspace/mirrors/')
+}
 
 /**
  * 持久化文件（绝对路径）。为空表示不落盘（单元测试默认如此）。
@@ -113,26 +124,36 @@ export function defaultGrantedRootsFile(env = process.env) {
  * 登记一个已获访问权的目录。
  * @param {string} path - 绝对路径
  * @param {string} [name] - 显示名；省略取末段
- * @returns {{ id: string, name: string, path: string, kind: 'granted', readOnly: true } | undefined}
+ * @param {{ readOnly?: boolean }} [options] - 沙箱镜像传 `{ readOnly: false }`（可写副本）
+ * @returns {{ id: string, name: string, path: string, kind: 'granted', readOnly: boolean } | undefined}
  */
-export function registerGrantedRoot(path, name = '') {
+export function registerGrantedRoot(path, name = '', options = {}) {
   if (typeof path !== 'string' || path === '' || !isAbsolute(path)) return undefined
   const target = normalized(path)
+  // 系统选择器给的目录只读（手机实测：可列可建目录，写文件一律 Permission denied）；
+  // 沙箱镜像例外 —— 那是我方副本，必须可写，否则模型改完保存不进去。
+  const readOnly = options.readOnly === false || isSandboxMirror(path) ? false : true
   const existing = grantedRoots.find((root) => normalized(root.path) === target)
-  if (existing !== undefined) return existing
+  if (existing !== undefined) {
+    if (existing.readOnly === true && readOnly === false) {
+      existing.readOnly = false
+      persist()
+    }
+    return existing
+  }
   const root = {
     id: `granted-${grantedRoots.length + 1}`,
     name: name !== '' ? name : basename(resolve(path)) || path,
     path: resolve(path),
     kind: 'granted',
-    readOnly: true,
+    readOnly,
   }
   grantedRoots.push(root)
   persist()
   return root
 }
 
-/** @returns {Array<{ id: string, name: string, path: string, kind: 'granted', readOnly: true }>} */
+/** @returns {Array<{ id: string, name: string, path: string, kind: 'granted', readOnly: boolean }>} */
 export function grantedRootList() {
   return grantedRoots.map((root) => ({ ...root }))
 }

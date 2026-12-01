@@ -45,6 +45,24 @@ window.__ModuleLoader__.load({
       pickFolderHint: '手机上的「安全访问」只能授予**只读**目录：选中后可以浏览与阅读，写入会被系统拒绝。需要读写请用「沙箱」工作区 + 「从文件导入」。',
       pickFolderUnreadable: '选中的文件夹不可读（平台未真正授予访问权）。请换一个文件夹试试。',
       pickFolderDone: '已把只读目录挂为工作区：',
+      mirror: '镜像文件夹（可写）',
+      mirroring: '镜像中…',
+      mirrorCancelled: '已取消镜像。',
+      mirrorHint: '选一个手机文件夹，整份复制进沙箱当**可写**工作区：在 DSH 里随便改，改完点「导出 zip」保存出去。',
+      mirrorUnreadable: '选中的文件夹读不出来（平台没有真正授予访问权）。',
+      exportMirror: '导出 zip',
+      exporting: '导出中…',
+      exportDone: '已导出：',
+      exportCancelled: '已取消导出。',
+      exportNoMirror: '还没有镜像，先点「镜像文件夹（可写）」。',
+      exportFile: '导出',
+      exportFileDone: '已导出：',
+      exportFilesTitle: '可选文件（点「导出」另存到手机）',
+      exportFilesEmpty: '这里没有可导出的文件。',
+      exportRootMirror: '当前镜像',
+      exportRootWorkspace: '沙箱工作区',
+      exportRootHome: '会话数据',
+      exportSource: '来源：',
 
     }
 
@@ -161,6 +179,17 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState('')
       const [importing, setImporting] = React.useState(false)
       const [pickingFolder, setPickingFolder] = React.useState(false)
+    const [mirroring, setMirroring] = React.useState(false)
+    const [exporting, setExporting] = React.useState(false)
+    const [mirror, setMirror] = React.useState(null)
+    const [mirrorFiles, setMirrorFiles] = React.useState([])
+    // 导出来源：`mirror` 只列当前镜像、`workspace` 列整个沙箱工作区、
+    // `home` 列会话数据目录（`<files>/dsh-home`）——会话里编辑的文件常常落在后两者，
+    // 从镜像里导出只会拿到那份没被改过的快照。
+    const [exportRoot, setExportRoot] = React.useState('mirror')
+    const [exportDir, setExportDir] = React.useState('')
+    const [exportingPath, setExportingPath] = React.useState('')
+    const [removing, setRemoving] = React.useState(false)
       const [gate, setGate] = React.useState(null)
       const [creating, setCreating] = React.useState(false)
       const [folderName, setFolderName] = React.useState('')
@@ -260,8 +289,85 @@ window.__ModuleLoader__.load({
         setGate(null)
         setError('')
         enterTab('sandbox')
+        // 重开面板时把上次的镜像捞回来，否则「导出 zip」永远是灰的。
+        const rehydrateMirror = async () => {
+          try {
+            const known = await callRoute('/mirrors', {}, 30_000)
+            if (!mounted.current) return
+            if (known?.ok !== true || !Array.isArray(known.mirrors) || known.mirrors.length === 0) return
+            const newest = known.mirrors[0]
+            if (typeof newest?.slug !== 'string' || newest.slug === '') return
+            setMirror((current) =>
+              current !== null
+                ? current
+                : {
+                    slug: newest.slug,
+                    dir: typeof newest.dir === 'string' ? newest.dir : '',
+                    files: typeof newest.files === 'number' ? newest.files : 0,
+                  },
+            )
+          } catch (failure) {
+            // 清单拿不到不挡主流程，只是导出按钮会灰着。
+          }
+        }
+        void rehydrateMirror()
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [open])
+
+      // 镜像一有就拉它的文件清单：单文件导出要按「哪个文件」点，而不是只有整目录 zip。
+      React.useEffect(() => {
+        if (!open) return
+        const root = exportRoot === 'mirror' ? '' : exportRoot
+        const slug = mirror === null ? '' : mirror.slug
+        if (root === '' && slug === '') {
+          setMirrorFiles([])
+          return undefined
+        }
+        let cancelled = false
+        const load = async () => {
+          try {
+            const payload = await callRoute('/mirror-files', root === '' ? { slug } : { root }, 60_000)
+            if (cancelled || !mounted.current) return
+            setMirrorFiles(payload?.ok === true && Array.isArray(payload.files) ? payload.files : [])
+            setExportDir(payload?.ok === true && typeof payload.dir === 'string' ? payload.dir : '')
+          } catch (failure) {
+            if (!cancelled && mounted.current) setMirrorFiles([])
+          }
+        }
+        void load()
+        return () => {
+          cancelled = true
+        }
+      }, [open, mirror, exportRoot])
+
+      /** 把一个文件另存到用户挑的位置（系统保存器）。 */
+      const exportFile = async (rel) => {
+        const root = exportRoot === 'mirror' ? '' : exportRoot
+        if (root === '' && mirror === null) return
+        // 镜像走绝对路径（`<镜像目录>/<rel>`）；工作区/会话数据走相对路径 + root。
+        const absolute = root === '' ? `${mirror.dir}/${rel}` : rel
+        setExportingPath(rel)
+        setError('')
+        setNotice('')
+        try {
+          const payload = await callRoute('/export-file', root === '' ? { path: absolute } : { path: absolute, root }, 900_000)
+          if (!mounted.current) return
+          if (payload.ok !== true) {
+            const detail = payload.error ? (payload.error.message ?? payload.error) : 'unknown'
+            setError(`${COPY.failed}: ${detail}`)
+            return
+          }
+          if (payload.cancelled === true) {
+            setNotice(COPY.exportCancelled)
+            return
+          }
+          setNotice(`${COPY.exportFileDone}${payload.savedUri ?? payload.fileName ?? rel}`)
+        } catch (failure) {
+          if (mounted.current) setError(`${COPY.failed}: ${failure instanceof Error ? failure.message : String(failure)}`)
+        } finally {
+          if (mounted.current) setExportingPath('')
+        }
+      }
 
       if (!open) return null
 
@@ -353,6 +459,111 @@ window.__ModuleLoader__.load({
           if (mounted.current) setError(`${COPY.failed}: ${failure instanceof Error ? failure.message : String(failure)}`)
         } finally {
           if (mounted.current) setPickingFolder(false)
+        }
+      }
+
+      /**
+       * 把手机上的一个**文件夹**整份复制进沙箱，当可写工作区用。
+       *
+       * 为什么不直接挂载：手机系统给第三方应用的是只读授予（写回一律 EPERM），
+       * 而 DSH 需要真读写。复制进来后副本在应用沙箱里，读写无限制，改完再导出。
+       */
+      const mirrorFolder = async () => {
+        setMirroring(true)
+        setError('')
+        setNotice('')
+        try {
+          const payload = await callRoute('/mirror-import', {}, 900_000)
+          if (!mounted.current) return
+          if (payload.ok !== true) {
+            const detail = payload.error ? (payload.error.message ?? payload.error) : 'unknown'
+            setError(`${COPY.failed}: ${detail}`)
+            return
+          }
+          if (payload.cancelled === true) {
+            setNotice(COPY.mirrorCancelled)
+            return
+          }
+          const files = typeof payload.files === 'number' ? payload.files : 0
+          if (files === 0 && typeof payload.dir === 'string') {
+            setNotice(COPY.mirrorUnreadable)
+            return
+          }
+          setMirror({ slug: payload.name, dir: payload.dir, files })
+          setNotice(`已镜像 ${files} 个文件（可写）到：${payload.dir}`)
+          setTab('sandbox')
+          setGate(null)
+          await loadListing(undefined)
+        } catch (failure) {
+          if (mounted.current) setError(`${COPY.failed}: ${failure instanceof Error ? failure.message : String(failure)}`)
+        } finally {
+          if (mounted.current) setMirroring(false)
+        }
+      }
+
+      /** 把当前镜像压成 zip，用系统保存器让用户挑落点。 */
+      const exportMirror = async () => {
+        if (mirror === null) {
+          setNotice(COPY.exportNoMirror)
+          return
+        }
+        setExporting(true)
+        setError('')
+        setNotice('')
+        try {
+          const payload = await callRoute('/mirror-export', { slug: mirror.slug }, 900_000)
+          if (!mounted.current) return
+          if (payload.ok !== true) {
+            const detail = payload.error ? (payload.error.message ?? payload.error) : 'unknown'
+            setError(`${COPY.failed}: ${detail}`)
+            return
+          }
+          if (payload.cancelled === true) {
+            setNotice(COPY.exportCancelled)
+            return
+          }
+          setNotice(`${COPY.exportDone}${payload.savedUri ?? payload.zipName ?? ''}`)
+        } catch (failure) {
+          if (mounted.current) setError(`${COPY.failed}: ${failure instanceof Error ? failure.message : String(failure)}`)
+        } finally {
+          if (mounted.current) setExporting(false)
+        }
+      }
+
+      /**
+       * 废弃当前镜像：删掉沙箱副本（和它的导出 zip），并把它从额外根里注销。
+       *
+       * 为什么需要：镜像是整目录**一次性快照**，源目录后来新增的文件不会自动进来；
+       * 用户要么重新镜像（多出一份新 slug），要么先把这个旧副本删掉 —— 没有这一步，
+       * 沙箱里会不断堆积几百 MB 到几 GB 的死副本。
+       */
+      const discardMirror = async () => {
+        if (mirror === null) {
+          setNotice(COPY.exportNoMirror)
+          return
+        }
+        const question = `废弃镜像「${mirror.slug}」？沙箱里的这份副本会被永久删除（源目录不受影响）。`
+        if (typeof globalThis.confirm === 'function' && globalThis.confirm(question) !== true) return
+        setRemoving(true)
+        setError('')
+        setNotice('')
+        try {
+          const payload = await callRoute('/mirror-remove', { slug: mirror.slug }, 300_000)
+          if (!mounted.current) return
+          if (payload.ok !== true) {
+            const detail = payload.error ? (payload.error.message ?? payload.error) : 'unknown'
+            setError(`${COPY.failed}: ${detail}`)
+            return
+          }
+          setMirror(null)
+          setMirrorFiles([])
+          setNotice(`已废弃镜像：${mirror.slug}`)
+          setTab('sandbox')
+          await loadListing(undefined)
+        } catch (failure) {
+          if (mounted.current) setError(`${COPY.failed}: ${failure instanceof Error ? failure.message : String(failure)}`)
+        } finally {
+          if (mounted.current) setRemoving(false)
         }
       }
 
@@ -460,6 +671,9 @@ window.__ModuleLoader__.load({
                 pickingFolder
                   ? h('button', { type: 'button', style: S.btn(false), disabled: true }, COPY.pickingFolder)
                   : h('button', { type: 'button', style: S.btn(false), onClick: pickFolderReadOnly }, COPY.pickFolder),
+                mirroring
+                  ? h('button', { type: 'button', style: S.btn(false), disabled: true }, COPY.mirroring)
+                  : h('button', { type: 'button', style: S.btn(false), onClick: mirrorFolder }, COPY.mirror),
               ),
             ),
             !loading && gate === null && listing !== null && (listing.entries ?? []).length === 0 &&
@@ -483,6 +697,42 @@ window.__ModuleLoader__.load({
                 ),
                 listing.truncated ? h('div', { style: S.muted }, COPY.truncated) : null,
               ),
+              h('div', { style: { marginTop: 10 } },
+              h('div', { style: S.muted }, COPY.exportFilesTitle),
+              h('div', { style: { display: 'flex', gap: 6, padding: '6px 0' } },
+                ...[
+                  ['mirror', COPY.exportRootMirror],
+                  ['workspace', COPY.exportRootWorkspace],
+                  ['home', COPY.exportRootHome],
+                ].map(([key, label]) =>
+                  h('button', {
+                    key,
+                    type: 'button',
+                    style: S.btn(exportRoot !== key),
+                    onClick: () => setExportRoot(key),
+                  }, label),
+                ),
+              ),
+              // 把来源目录和每个文件的字节数摊开：镜像里那份是快照（几字节），
+              // 会话真正改过的文件在另一个目录（几十/几百字节），一眼就能分辨。
+              h('div', { style: { fontSize: 12, color: '#888', wordBreak: 'break-all', padding: '0 0 6px' } },
+                `${COPY.exportSource}${exportDir === '' ? '—' : exportDir}（${mirrorFiles.length}）`,
+              ),
+              mirrorFiles.length === 0
+                ? h('div', { style: S.muted }, COPY.exportFilesEmpty)
+                : h('div', null,
+                    ...mirrorFiles.map((file) =>
+                      h('div', { key: file.rel, style: S.row },
+                        h('span', { style: { opacity: 0.65 } }, '📄'),
+                        h('span', { style: { flex: 1 } }, file.rel),
+                        h('span', { style: { opacity: 0.55, fontSize: 12, marginRight: 6 } }, `${file.bytes} B`),
+                        exportingPath === file.rel
+                          ? h('button', { type: 'button', style: S.btn(false), disabled: true }, COPY.exporting)
+                          : h('button', { type: 'button', style: S.btn(false), onClick: () => exportFile(file.rel) }, COPY.exportFile),
+                      ),
+                    ),
+                  ),
+            ),
           ),
           h('div', { style: S.footer },
             creating
@@ -506,6 +756,15 @@ window.__ModuleLoader__.load({
                   disabled: listing === null,
                   onClick: () => setCreating(true),
                 }, COPY.newFolder),
+            mirroring
+              ? h('button', { type: 'button', style: S.btn(false), disabled: true }, COPY.mirroring)
+              : h('button', { type: 'button', style: S.btn(false), onClick: mirrorFolder }, COPY.mirror),
+            exporting
+              ? h('button', { type: 'button', style: S.btn(false), disabled: true }, COPY.exporting)
+              : h('button', { type: 'button', style: S.btn(false), disabled: mirror === null, onClick: exportMirror }, COPY.exportMirror),
+            removing
+              ? h('button', { type: 'button', style: S.btn(false), disabled: true }, '废弃中…')
+              : h('button', { type: 'button', style: S.btn(false), disabled: mirror === null, onClick: discardMirror }, '废弃镜像'),
             h('div', { style: S.spacer }),
             h('button', { type: 'button', style: S.btn(false), onClick: onCancel }, COPY.cancel),
             h('button', {

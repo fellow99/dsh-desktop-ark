@@ -20,7 +20,7 @@
  */
 
 import { invoke as invokeHost, USER_CHOICE_TIMEOUT_MS } from '@dsh-ohos/host-bridge'
-import { registerGrantedRoot } from './granted-roots.js'
+import { forgetGrantedRoot, grantedRootList, registerGrantedRoot } from './granted-roots.js'
 
 /** 路由前缀（对话框客户端据此调用）。 */
 export const PICKER_ROUTE_PREFIX = '/_ohos/picker'
@@ -354,5 +354,234 @@ export function registerPickerRoutes(ctx, picker) {
         },
       }),
     'workspace-picker: POST pick-folder',
+  )
+
+  /**
+   * 已有镜像清单（`POST /_ohos/picker/mirrors`）。
+   *
+   * 面板换工作区会重载页面，内存状态清零；`导出 zip` 按钮靠这份清单在重开后恢复。
+   */
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${PICKER_ROUTE_PREFIX}/mirrors`,
+        handler: async (req, res) => {
+          if (rejected(req, res)) return
+          if (req.method !== 'POST' && req.method !== 'GET') {
+            sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use GET or POST' } })
+            return
+          }
+          try {
+            const reply = await invokeHost('fs.mirror', { action: 'list' }, { timeoutMs: 30_000 })
+            sendJson(res, 200, reply ?? { ok: true, mirrors: [] })
+          } catch (error) {
+            sendJson(res, 200, {
+              ok: false,
+              mirrors: [],
+              error: { code: 'list-failed', message: error instanceof Error ? error.message : String(error) },
+            })
+          }
+        },
+      }),
+    'workspace-picker: POST mirror-list',
+  )
+
+  /**
+   * 可写镜像（`POST /_ohos/picker/mirror-import`）。
+   *
+   * 用户要的是「在手机上能读写自己的文件夹」，而平台只给只读授予（实测
+   * `requestPermissionsFromUser` 回 `authResults=[2,2]`、`readdir`/`write` 全 `EPERM`，
+   * 见 docs/ACL配置.md §9）。宿主的办法是**复制**：选一个文件夹 → 递归复制进
+   * `<workspace>/mirrors/<名字>-<时间戳>`，副本在应用沙箱里，Node 侧读写无限制。
+   *
+   * 这里把副本目录登记成额外根，客户端随后把它当普通可写工作区打开。
+   */
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${PICKER_ROUTE_PREFIX}/mirror-import`,
+        handler: async (req, res) => {
+          if (rejected(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use POST' } })
+            return
+          }
+          try {
+            const reply = await invokeHost('fs.mirror', { action: 'import' }, { timeoutMs: 900_000 })
+            if (reply?.ok === true && reply.cancelled !== true && typeof reply.dir === 'string' && reply.dir !== '') {
+              // 镜像是我们沙箱里的副本 ⇒ 必须可写（否则模型改完文件保存不进镜像，用户拷出去还是原版）。
+              registerGrantedRoot(reply.dir, '', { readOnly: false })
+            }
+            sendJson(res, 200, reply ?? { ok: false, error: { code: 'mirror-failed', message: 'no reply' } })
+          } catch (error) {
+            sendJson(res, 200, {
+              ok: false,
+              error: { code: 'mirror-failed', message: error instanceof Error ? error.message : String(error) },
+            })
+          }
+        },
+      }),
+    'workspace-picker: POST mirror-import',
+  )
+
+  /**
+   * 导出镜像（`POST /_ohos/picker/mirror-export`）：把 `<workspace>/mirrors/<slug>` 压成 zip，
+   * 再用系统保存器让用户挑落点。入参 `{ slug }`。
+   *
+   * 为什么导出 zip 而不是逐文件写回：picker 给的只读授予不允许写回原目录，
+   * 一次保存器交互把整棵树交出去，比每个文件弹一次对话框现实得多。
+   */
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${PICKER_ROUTE_PREFIX}/mirror-export`,
+        handler: async (req, res) => {
+          if (rejected(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use POST' } })
+            return
+          }
+          const body = await readJsonBody(req)
+          const slug = body !== null && typeof body.slug === 'string' ? body.slug : ''
+          if (slug === '') {
+            sendJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'slug is required' } })
+            return
+          }
+          try {
+            const reply = await invokeHost('fs.mirror', { action: 'export', slug }, { timeoutMs: 900_000 })
+            sendJson(res, 200, reply ?? { ok: false, error: { code: 'export-failed', message: 'no reply' } })
+          } catch (error) {
+            sendJson(res, 200, {
+              ok: false,
+              error: { code: 'export-failed', message: error instanceof Error ? error.message : String(error) },
+            })
+          }
+        },
+      }),
+    'workspace-picker: POST mirror-export',
+  )
+
+  /**
+   * 列出镜像里的文件（`POST /_ohos/picker/mirror-files`）：入参 `{ slug }`，
+   * 返回 `{ ok, slug, dir, files: [{ rel, bytes }] }`，给「单文件导出」列表用。
+   */
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${PICKER_ROUTE_PREFIX}/mirror-files`,
+        handler: async (req, res) => {
+          if (rejected(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use POST' } })
+            return
+          }
+          const body = await readJsonBody(req)
+          const slug = body !== null && typeof body.slug === 'string' ? body.slug : ''
+          const root = body !== null && typeof body.root === 'string' ? body.root : ''
+          const isRoot = root === 'workspace' || root === 'home'
+          if (slug === '' && !isRoot) {
+            sendJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'slug or root is required' } })
+            return
+          }
+          try {
+            const args = isRoot ? { action: 'files', root } : { action: 'files', slug }
+            const reply = await invokeHost('fs.mirror', args, { timeoutMs: 60_000 })
+            sendJson(res, 200, reply ?? { ok: false, error: { code: 'list-failed', message: 'no reply' } })
+          } catch (error) {
+            sendJson(res, 200, {
+              ok: false,
+              error: { code: 'list-failed', message: error instanceof Error ? error.message : String(error) },
+            })
+          }
+        },
+      }),
+    'workspace-picker: POST mirror-files',
+  )
+
+  /**
+   * 废弃镜像（`POST /_ohos/picker/mirror-remove`）：入参 `{ slug }`，删掉沙箱副本（连同它的导出 zip），
+   * 并把它从额外根里注销，界面上就不会再出现一个指向空目录的工作区。
+   *
+   * 为什么需要：镜像是整目录一次性快照（不是同步），源目录后来新增的文件不会自己进来；
+   * 用户要么重新镜像（会多出一份新 slug）、要么删掉旧的，所以必须有「废弃」这一步。
+   */
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${PICKER_ROUTE_PREFIX}/mirror-remove`,
+        handler: async (req, res) => {
+          if (rejected(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use POST' } })
+            return
+          }
+          const body = await readJsonBody(req)
+          const slug = body !== null && typeof body.slug === 'string' ? body.slug : ''
+          if (slug === '') {
+            sendJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'slug is required' } })
+            return
+          }
+          try {
+            const reply = await invokeHost('fs.mirror', { action: 'remove', slug }, { timeoutMs: 300_000 })
+            if (reply?.ok === true) {
+              const dir = typeof reply.dir === 'string' ? reply.dir : ''
+              const hit = grantedRootList().find((root) => dir !== '' && root.path === dir)
+              if (hit !== undefined) forgetGrantedRoot(hit.id)
+            }
+            sendJson(res, 200, reply ?? { ok: false, error: { code: 'remove-failed', message: 'no reply' } })
+          } catch (error) {
+            sendJson(res, 200, {
+              ok: false,
+              error: { code: 'remove-failed', message: error instanceof Error ? error.message : String(error) },
+            })
+          }
+        },
+      }),
+    'workspace-picker: POST mirror-remove',
+  )
+
+  /**
+   * 导出单个文件（`POST /_ohos/picker/export-file`）：把工作区里的一个文件另存到用户挑的位置。
+   * 入参 `{ path }`（绝对路径，或以工作区根为基准的相对路径）。
+   *
+   * 为什么单独一条：镜像的「导出 zip」是整目录粒度，改完一个文件却要打包再解压太重；
+   * 这条走系统保存器一次交互，直接把字节写到用户选的文件名上。
+   */
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${PICKER_ROUTE_PREFIX}/export-file`,
+        handler: async (req, res) => {
+          if (rejected(req, res)) return
+          if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use POST' } })
+            return
+          }
+          const body = await readJsonBody(req)
+          const target = body !== null && typeof body.path === 'string' ? body.path : ''
+          if (target === '') {
+            sendJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'path is required' } })
+            return
+          }
+          try {
+            const root = body !== null && typeof body.root === 'string' ? body.root : ''
+            const args = root === '' ? { action: 'export-file', path: target } : { action: 'export-file', path: target, root }
+            const reply = await invokeHost('fs.mirror', args, { timeoutMs: 900_000 })
+            sendJson(res, 200, reply ?? { ok: false, error: { code: 'export-failed', message: 'no reply' } })
+          } catch (error) {
+            sendJson(res, 200, {
+              ok: false,
+              error: { code: 'export-failed', message: error instanceof Error ? error.message : String(error) },
+            })
+          }
+        },
+      }),
+    'workspace-picker: POST export-file',
   )
 }
