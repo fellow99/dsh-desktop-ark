@@ -39,8 +39,20 @@ import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { Service } from '@deepseek-ai/cordis'
 import { invoke as invokeHost, USER_CHOICE_TIMEOUT_MS } from '@dsh-ohos/host-bridge'
 import { registerPickerRoutes } from './routes.js'
+import { defaultGrantedRootsFile, grantedRootList, loadGrantedRoots } from './granted-roots.js'
 
 export { registerPickerRoutes }
+export {
+  registerGrantedRoot,
+  grantedRootList,
+  clearGrantedRoots,
+  loadGrantedRoots,
+  forgetGrantedRoot,
+  configureGrantedRoots,
+  grantedRootsFile,
+  defaultGrantedRootsFile,
+  GRANTED_ROOTS_FILE_NAME,
+} from './granted-roots.js'
 
 /**
  * Root ids in the fixed tab order.
@@ -250,6 +262,20 @@ export class OhosDirectoryPicker extends Service {
     }
     // 启动可见性：诊断「服务是否真的注册了」比猜 RPC 是否挂起更快（见 logs/20261019-1）。
     console.log(`[workspace-picker] registered ctx.directoryPicker roots=${this.roots.map((root) => root.id).join(',')}`)
+    // 恢复上次「安全访问」选过的目录：只恢复“位置”，不恢复“权限”（详见 granted-roots.js）。
+    // `config.persistGrantedRoots === false` 时完全不动盘（单元测试用）；
+    // `config.grantedRootsFile` 可显式指定文件，否则取 `<DSH_HOME>/ohos-granted-roots.json`。
+    if (this.config.persistGrantedRoots !== false) {
+      const storeFile = typeof this.config.grantedRootsFile === 'string'
+        ? this.config.grantedRootsFile
+        : defaultGrantedRootsFile()
+      if (storeFile !== '') {
+        const restored = loadGrantedRoots({ file: storeFile })
+        if (restored.length > 0) {
+          console.log(`[workspace-picker] granted roots restored=${restored.length} file=${storeFile}`)
+        }
+      }
+    }
   }
 
   /**
@@ -257,7 +283,18 @@ export class OhosDirectoryPicker extends Service {
    * @returns {Array<Record<string, unknown>>}
    */
   rootsDescriptor() {
-    return this.roots.map(root => ({ ...root }))
+    return this.allRoots().map(root => ({ ...root }))
+  }
+
+  /**
+   * 固定根 + 运行期授予的额外根。
+   *
+   * 额外根来自手机「安全访问」的目录选择（真实路径与 `DSH_OHOS_USER_ROOT` 拼出的名字不同，
+   * 只有登记进来才过得了围栏）。这些根是只读的。
+   * @returns {Array<Record<string, any>>}
+   */
+  allRoots() {
+    return this.roots.concat(grantedRootList())
   }
 
   /**
@@ -317,7 +354,7 @@ export class OhosDirectoryPicker extends Service {
   async list(path, signal) {
     if (process.env.DSH_OHOS_PICKER_TRACE === '1') console.log(`[workspace-picker] list(${String(path)})`)
     const raw = path ?? this.roots[0].path
-    const { root, path: target } = fencePath(raw, this.roots)
+    const { root, path: target } = fencePath(raw, this.allRoots())
     signal?.throwIfAborted()
     if (root.id === 'sandbox') {
       try {
@@ -344,6 +381,13 @@ export class OhosDirectoryPicker extends Service {
       if (code === 'ENOENT' || code === 'ENOTDIR') failure.missing = true
       if ((code === 'EACCES' || code === 'EPERM') && root.permission !== undefined) failure.permissionRequired = true
       if (root.permission !== undefined) failure.permission = root.permission
+      // 「安全访问」的授予只对授予它的那次运行有效：重启后目录还在、位置也对，但读不动。
+      // 明确区分成「授权过期」而不是「越界/不存在」，界面才知道该提示重新选择。
+      if (root.readOnly === true && (code === 'EACCES' || code === 'EPERM')) {
+        failure.grantExpired = true
+        failure.permissionRequired = false
+        failure.message = `cannot list ${target}: the folder's system grant expired, pick it again to restore read access (${messageOf(error)})`
+      }
       throw failure
     }
     if (!info.isDirectory()) {
@@ -368,7 +412,7 @@ export class OhosDirectoryPicker extends Service {
    */
   async createDirectory(path, name) {
     if (process.env.DSH_OHOS_PICKER_TRACE === '1') console.log(`[workspace-picker] createDirectory(${String(path)}, ${String(name)})`)
-    const { root, path: parent } = fencePath(path, this.roots)
+    const { root, path: parent } = fencePath(path, this.allRoots())
     if (typeof name !== 'string' || name.trim() === '' || name === '.' || name === '..' || /[/\\]/.test(name)) {
       throw new DirectoryPickerError('directory-create-failed', resolve(parent, String(name)), `"${name}" is not a single path segment`)
     }
@@ -450,9 +494,28 @@ export class OhosDirectoryPicker extends Service {
    *   `granted === null` 表示无法判定（宿主桥不可用或目录缺失），调用方不得当作已授权。
    */
   async permission(rootId) {
-    const root = this.roots.find((candidate) => candidate.id === rootId)
+    const root = this.allRoots().find((candidate) => candidate.id === rootId)
     if (root === undefined) {
       return { rootId, granted: null, result: 'unknown-root', detail: `unknown root ${JSON.stringify(rootId)}` }
+    }
+    // 「安全访问」选中的目录：登记只说明“用户在本次/上次选过它”，权限仍要现场复核。
+    // 系统给的授予通常只对授予它的那次运行有效，重启后目录就可能读不动（实测）。
+    if (root.readOnly === true) {
+      const grantedAccess = await this.probeAccess(root)
+      if (grantedAccess === 'readable') {
+        return { rootId, granted: true, result: 'granted', readOnly: true, path: root.path, detail: 'granted by the system folder picker (read-only)' }
+      }
+      if (grantedAccess === 'missing') {
+        return { rootId, granted: null, result: 'missing', readOnly: true, path: root.path, detail: `root path does not exist: ${root.path}` }
+      }
+      return {
+        rootId,
+        granted: false,
+        result: 'expired',
+        readOnly: true,
+        path: root.path,
+        detail: 'the folder was granted by the system picker in an earlier run; pick it again to restore read access',
+      }
     }
     const access = await this.probeAccess(root)
     if (access === 'missing') {

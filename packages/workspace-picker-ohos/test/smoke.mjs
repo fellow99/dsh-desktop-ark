@@ -12,10 +12,10 @@
  */
 
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -310,15 +310,17 @@ function fakeReq(method, body) {
   }
 }
 
-await test('routes: 注册 5 条；未授权请求被 connection 拒绝', async () => {
+await test('routes: 注册 7 条；未授权请求被 connection 拒绝', async () => {
   const picker2 = new picker.OhosDirectoryPicker(fakeCtx(), config)
   const ctx = routeCtx(undefined)
   picker.registerPickerRoutes(ctx, picker2)
   assert.deepEqual([...ctx.routes.keys()].sort(), [
     '/_ohos/picker/create',
+    '/_ohos/picker/import',
     '/_ohos/picker/list',
     '/_ohos/picker/permission',
     '/_ohos/picker/permission/request',
+    '/_ohos/picker/pick-folder',
     '/_ohos/picker/roots',
   ])
 
@@ -493,6 +495,103 @@ await test('permission(): 设备没有该目录时报 missing，而不是「未�
   assert.ok(listFailure !== null)
   assert.equal(listFailure.missing, true)
   assert.equal(listFailure.permissionRequired, undefined)
+})
+
+await test('POST import: 透传宿主 fs.pickFiles；取消不算失败，宿主未实现才是失败', async () => {
+  bridgeState.fail = false
+  const service = new picker.OhosDirectoryPicker(fakeCtx(), config)
+  const importCtx = routeCtx(undefined)
+  picker.registerPickerRoutes(importCtx, service)
+
+  bridgeState.pickFiles = {
+    ok: true,
+    dir: join(workspace, 'imports'),
+    cancelled: false,
+    files: [{ name: 'a.pdf', path: join(workspace, 'imports', 'a.pdf'), size: 2939616 }],
+  }
+  const okReq = fakeReq('POST', { maxCount: 5 })
+  const okRes = fakeRes()
+  const okPending = importCtx.routes.get('/_ohos/picker/import')(okReq, okRes)
+  okReq.emitBody()
+  await okPending
+  const okBody = JSON.parse(okRes.body)
+  assert.equal(okBody.ok, true)
+  assert.equal(okBody.cancelled, false)
+  assert.equal(okBody.files[0].name, 'a.pdf')
+  const call = bridgeState.invocations.at(-1)
+  assert.equal(call.name, 'fs.pickFiles')
+  assert.equal(call.args.maxCount, 5)
+
+  bridgeState.pickFiles = { ok: true, dir: join(workspace, 'imports'), cancelled: true, files: [] }
+  const cancelReq = fakeReq('POST', {})
+  const cancelRes = fakeRes()
+  const cancelPending = importCtx.routes.get('/_ohos/picker/import')(cancelReq, cancelRes)
+  cancelReq.emitBody()
+  await cancelPending
+  const cancelBody = JSON.parse(cancelRes.body)
+  assert.equal(cancelBody.ok, true, '用户取消不是错误')
+  assert.equal(cancelBody.cancelled, true)
+
+  bridgeState.pickFiles = null
+  const failReq = fakeReq('POST', {})
+  const failRes = fakeRes()
+  const failPending = importCtx.routes.get('/_ohos/picker/import')(failReq, failRes)
+  failReq.emitBody()
+  await failPending
+  const failBody = JSON.parse(failRes.body)
+  assert.equal(failBody.ok, false)
+  assert.equal(failBody.error.code, 'import-failed')
+
+  bridgeState.pickFiles = null
+  bridgeState.fail = false
+})
+
+await test('granted roots: 落盘后重启能恢复位置，但权限仍要现场复核', async () => {
+  const grantedDir = mkdtempSync(join(tmpdir(), 'dsh-ohos-granted-'))
+  const storeFile = join(mkdtempSync(join(tmpdir(), 'dsh-ohos-granted-store-')), picker.GRANTED_ROOTS_FILE_NAME)
+
+  picker.configureGrantedRoots({ file: storeFile })
+  const root = picker.registerGrantedRoot(grantedDir)
+  assert.ok(root !== undefined, '登记成功')
+  assert.equal(root.readOnly, true)
+  assert.ok(existsSync(storeFile), '写入了持久化文件')
+  const saved = JSON.parse(readFileSync(storeFile, 'utf8'))
+  assert.equal(saved.roots.length, 1)
+  assert.equal(saved.roots[0].path, resolve(grantedDir))
+
+  // 模拟进程重启：清内存再 load，位置应恢复。
+  picker.clearGrantedRoots({ persist: false })
+  assert.equal(picker.grantedRootList().length, 0)
+  const restored = picker.loadGrantedRoots()
+  assert.equal(restored.length, 1)
+  assert.equal(restored[0].path, resolve(grantedDir))
+  assert.equal(restored[0].readOnly, true)
+
+  // 目录可读时，围栏认它（`kind: 'granted'`），且 `permission()` 报「已授予（只读）」。
+  const readable = await picker.fencePath(resolve(grantedDir), picker.resolveRoots({ sandboxRoot: workspace, userRoot }, process.env).concat(picker.grantedRootList()))
+  assert.equal(readable.root.kind, 'granted')
+
+  const tempService = new picker.OhosDirectoryPicker(fakeCtx(), { sandboxRoot: workspace, userRoot, persistGrantedRoots: false })
+  const grantedState = await tempService.permission(restored[0].id)
+  assert.equal(grantedState.granted, true)
+  assert.equal(grantedState.result, 'granted')
+  assert.equal(grantedState.readOnly, true)
+
+  // 目录不存在时不能假装已授权。
+  const missingRoot = picker.registerGrantedRoot(join(grantedDir, 'not-there'))
+  assert.ok(missingRoot !== undefined)
+  const missingState = await tempService.permission(missingRoot.id)
+  assert.equal(missingState.granted, null)
+  assert.equal(missingState.result, 'missing')
+
+  // 忘了它 → 文件里也清掉。
+  assert.equal(picker.forgetGrantedRoot(missingRoot.id), true)
+  assert.equal(picker.forgetGrantedRoot(missingRoot.id), false)
+  assert.equal(JSON.parse(readFileSync(storeFile, 'utf8')).roots.length, 1)
+
+  picker.clearGrantedRoots({ persist: false })
+  picker.configureGrantedRoots({ file: '' })
+  rmSync(grantedDir, { recursive: true, force: true })
 })
 
 rmSync(workspace, { recursive: true, force: true })

@@ -6,7 +6,9 @@
     "mainElement": "EntryAbility",
     "deviceTypes": [
       "2in1",
-      "tablet"
+      "tablet",
+      // phone：本机实验（Pura X Max / API 26）需要手机形态可装；上游仅声明 2in1/tablet。
+      "phone"
     ],
     "deliveryWithInstall": true,
     "installationFree": false,
@@ -94,6 +96,14 @@
       {
         "name": "ohos.permission.CUSTOM_SCREEN_CAPTURE",
         "reason": "$string:screen_capture",
+        "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
+      },
+      // 语音输入：ArkWeb 页面的 getUserMedia 与宿主侧的 speechRecognizer 都要它。
+      // 只声明还不够 —— 页面侧还需 Index.ets 的 onPermissionRequest 放行资源，
+      // 否则 composer 会显示「麦克风权限未开启，请在浏览器和系统设置中允许访问。」
+      {
+        "name": "ohos.permission.MICROPHONE",
+        "reason": "$string:microphone",
         "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
       }
       // ── 受限开放权限（需 ACL，Profile 必须授权，否则装机即拒）────────────────────

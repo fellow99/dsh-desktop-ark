@@ -7,10 +7,11 @@
  * - 没有 stage 时**跳过**（scaffold 阶段没有真实载荷），保留已有 `dsh.version`。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyFlockShim, applySharpShim, applyAttachmentDurabilityPatch, syncOhosPackages } from './lib/payload-shims.mjs';
+import { patchPayloadLogin } from './lib/payload-login.mjs';
 import { gzipSync } from 'node:zlib';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -35,6 +36,9 @@ try {
   applyFlockShim(STAGE, (line) => console.log(`[package-payload] ${line}`));
   applySharpShim(STAGE, (line) => console.log(`[package-payload] ${line}`));
   applyAttachmentDurabilityPatch(STAGE, (line) => console.log(`[package-payload] ${line}`));
+  // 登录：客户端 bundle 的 `{}.DSH_CLIENT_*` 占位必须换成字面量，否则 ui-settings-account
+  // 的 start() 直接抛错、点「登录」一个请求都不发（详见 scripts/lib/payload-login.mjs）。
+  patchPayloadLogin(STAGE, (line) => console.log(`[package-payload] ${line}`));
   // 204-plugin-git：isomorphic-git 闭包是 `collectGitRuntime()` 的产物，只会由装配链路物化；
   // 归档前在这里断言一次，避免「源码同步把生成物删掉」这类静默退化把没有闭包的包发到设备上。
   const gitNested = join(STAGE, 'node_modules/@dsh-ohos/git/node_modules/isomorphic-git/package.json');
@@ -56,11 +60,61 @@ try {
   fail(`垫片安装失败：${error instanceof Error ? error.message : String(error)}`);
 }
 
+/**
+ * 把仓库根的 `payload/**`（bootstrap.js、host.js、selfcheck.js、lib、shims、jitless）同步进 HAP 的
+ * `resfile/dsh-payload/`。
+ *
+ * 为什么必须在这里做：设备上 `files/payload/<sha>/` 只有解包出来的 `dsh/`，`bootstrap.js` 与
+ * `shims/` 是**直接从 HAP 资源读**的；而本脚本原来只写 `dsh.tar.gz`，导致改过 `payload/shims/*.js`
+ * 后资源里还是旧版本 —— 实测踩到：`fs.link` 回退改成 copy 后，设备日志仍打 `fallback -> rename`，
+ * 附件上传继续 `ATTACHMENT_WRITE_FAILED`。
+ */
+const SHIM_SRC = join(ROOT, 'payload');
+const PAYLOAD_RESOURCE_ENTRIES = ['bootstrap.js', 'host.js', 'selfcheck.js', 'lib', 'shims', 'jitless'];
+let payloadResourceChanges = 0;
+function syncPayloadResources() {
+  for (const name of PAYLOAD_RESOURCE_ENTRIES) {
+    const from = join(SHIM_SRC, name);
+    if (!existsSync(from)) continue;
+    const to = join(OUT_DIR, name);
+    const before = existsSync(to) && statSync(to).isFile() ? statSync(to) : null;
+    if (before && statSync(from).isFile()) {
+      if (before.size === statSync(from).size && readFileSync(from).equals(readFileSync(to))) continue;
+      copyFileSync(from, to);
+      payloadResourceChanges += 1;
+      continue;
+    }
+    cpSync(from, to, { recursive: true, force: true });
+    payloadResourceChanges += 1;
+  }
+  console.log(`[package-payload] 资源同步：payload/ → resfile/dsh-payload（${payloadResourceChanges} 项更新）`);
+}
+try {
+  mkdirSync(OUT_DIR, { recursive: true });
+  syncPayloadResources();
+} catch (error) {
+  fail(`资源同步失败：${error instanceof Error ? error.message : String(error)}`);
+}
+
 /** 固定 builtAt 用（默认取载荷树最新 mtime，保证重跑同输入同首行）。 */
 const builtAtArg = (() => {
   const index = process.argv.indexOf('--built-at');
   return index >= 0 ? process.argv[index + 1] : undefined;
 })();
+
+/**
+ * 210-profile-carryover 联调用：`DSH_PAYLOAD_STAMP=<x>` 会在载荷根留一个标记文件，使这份归档的
+ * sha12 与上一份不同 —— 设备上就能真实走一遍「换载荷 → 沿用旧 profile 的插件」。不设则不写，
+ * 保证正常构建仍然可复现（同输入同 hash）。
+ */
+const stamp = process.env.DSH_PAYLOAD_STAMP;
+const stampFile = join(STAGE, 'PAYLOAD-STAMP');
+if (typeof stamp === 'string' && stamp !== '') {
+  writeFileSync(stampFile, `${stamp}\n`);
+  console.log(`[package-payload] stamp ${stamp}（仅联调用，勿提交到发布构建）`);
+} else {
+  rmSync(stampFile, { force: true });
+}
 
 /**
  * profile 的运行期状态不进归档。
