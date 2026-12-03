@@ -63,7 +63,7 @@ function persist() {
   if (storeFile === '') return
   try {
     mkdirSync(dirname(storeFile), { recursive: true })
-    const body = `${JSON.stringify({ version: 1, roots: grantedRoots.map((root) => ({ path: root.path, name: root.name })) }, null, 2)}\n`
+    const body = `${JSON.stringify({ version: 1, roots: grantedRoots.map((root) => ({ path: root.path, name: root.name, readOnly: root.readOnly })) }, null, 2)}\n`
     const temp = `${storeFile}.tmp`
     writeFileSync(temp, body, { encoding: 'utf8', mode: 0o600 })
     renameSync(temp, storeFile)
@@ -86,7 +86,9 @@ export function loadGrantedRoots(options = {}) {
     for (const item of list) {
       if (item === null || typeof item !== 'object') continue
       if (typeof item.path !== 'string' || !isAbsolute(item.path)) continue
-      registerGrantedRoot(item.path, typeof item.name === 'string' ? item.name : '')
+      // readOnly 必须跟盘走：镜像（可写）根重启后仍是可写；
+      // 旧文件没存这个字段时按「只读」处理（safe-access 目录的本意）。
+      registerGrantedRoot(item.path, typeof item.name === 'string' ? item.name : '', { readOnly: item.readOnly === false ? false : true })
     }
   } catch (error) {
     console.warn(`workspace-picker: 无法读取授权目录（${storeFile}）：${error?.message ?? error}`)

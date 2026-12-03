@@ -20,6 +20,8 @@ export const state = {
   emptyResults: false,
   /** fs.pickFiles 的应答；null = 未登记（模拟宿主没实现该能力） */
   pickFiles: null,
+  /** fs.mirror 的应答；null = 未登记（模拟宿主没实现该能力） */
+  mirror: null,
 }
 
 /**
@@ -43,6 +45,7 @@ export async function invoke(name, args) {
     return { ok: true, authResults: [state.grantRequest === true ? 0 : -1] }
   }
   if (name === 'fs.pickFiles') return state.pickFiles ?? { ok: false, error: 'unregistered' }
+  if (name === 'fs.mirror') return state.mirror ?? { ok: false, error: 'unregistered' }
   return { ok: false, error: 'unregistered' }
 }
 

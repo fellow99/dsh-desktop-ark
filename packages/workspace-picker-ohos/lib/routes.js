@@ -414,7 +414,16 @@ export function registerPickerRoutes(ctx, picker) {
               // 镜像是我们沙箱里的副本 ⇒ 必须可写（否则模型改完文件保存不进镜像，用户拷出去还是原版）。
               registerGrantedRoot(reply.dir, '', { readOnly: false })
             }
-            sendJson(res, 200, reply ?? { ok: false, error: { code: 'mirror-failed', message: 'no reply' } })
+            if (reply?.ok !== true) {
+              // 与 import 路由同口径：宿主没实现/失败都要归成 mirror-failed，别把
+              // 桥的原始错误透给页面（页面只认 code）。
+              sendJson(res, 200, {
+                ok: false,
+                error: { code: 'mirror-failed', message: typeof reply?.hint === 'string' ? reply.hint : 'fs.mirror did not answer ok:true' },
+              })
+              return
+            }
+            sendJson(res, 200, reply)
           } catch (error) {
             sendJson(res, 200, {
               ok: false,

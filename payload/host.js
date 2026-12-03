@@ -356,26 +356,43 @@ function repairUserPatch(dshHome, log) {
     return result;
   }
   const lines = text.split(/\r?\n/);
-  const placeholderAt = lines.findIndex((line) => line.trim() === '[]');
-  const hasEntry = lines.some((line) => /^\s*-\s+id:\s*\S+/.test(line));
-  if (placeholderAt >= 0 && hasEntry) {
-    lines.splice(placeholderAt, 1);
-    result.repaired = true;
-  }
+  // 占位 "[]" 与真实条目共存会产出非法 YAML（宿主启动直接失败），稍后统一清理；
+  // 这里先做 provider 钉扎（可能追加条目），最后再清一次占位。
   const pinned = lines.some((line) => /defaultProvider:\s*ohos-local/.test(line));
-  const hasSpeechEntry = lines.some((line) => /^\s*-\s+id:\s*speech-to-text\s*$/.test(line));
+  const speechAt = lines.findIndex((line) => /^\s*-\s+id:\s*speech-to-text\s*$/.test(line));
+  const hasSpeechEntry = speechAt >= 0;
   if (!pinned) {
-    const speechAt = lines.findIndex((line) => /^\s*-\s+id:\s*speech-to-text\s*$/.test(line));
-    if (speechAt >= 0) {
-      // 条目在但没有（或不是）ohos-local：紧跟条目头插/换一行 config。
-      lines.splice(speechAt + 1, 0, '  config:', '    defaultProvider: ohos-local');
-    } else if (hasEntry) {
-      lines.push('- id: speech-to-text', '  config:', '    defaultProvider: ohos-local');
+    if (hasSpeechEntry) {
+      // 条目在但没有（或不是）ohos-local：先看条目里是否已有 defaultProvider——
+      // 有就原地替换值；没有 config: 才插入（重复的 config: 键 YAML 行为不可靠）。
+      let replaced = false;
+      for (let i = speechAt + 1; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (/^\s*-\s+id:/.test(line)) break;
+        if (/^\s+defaultProvider:/.test(line)) {
+          lines[i] = line.replace(/defaultProvider:.*/, 'defaultProvider: ohos-local');
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced && !lines.slice(speechAt + 1).some((line) => /^\s+config:/.test(line))) {
+        lines.splice(speechAt + 1, 0, '  config:', '    defaultProvider: ohos-local');
+      } else if (!replaced) {
+        // 已有 config: 块但没有 defaultProvider 行：紧跟 config: 补一行。
+        const configAt = lines.findIndex((line, index) => index > speechAt && /^\s+config:/.test(line));
+        lines.splice(configAt + 1, 0, '    defaultProvider: ohos-local');
+      }
     } else {
-      // 全空的 patch：直接就是一条。
       lines.push('- id: speech-to-text', '  config:', '    defaultProvider: ohos-local');
     }
     result.providerPinned = true;
+  }
+  // 占位 "[]" 与真实条目不能共存（模板默认是 "[]"，追加条目后必须删掉占位）。
+  const placeholderAt = lines.findIndex((line) => line.trim() === '[]');
+  const hasEntryNow = lines.some((line) => /^\s*-\s+id:\s*\S+/.test(line));
+  if (placeholderAt >= 0 && hasEntryNow) {
+    lines.splice(placeholderAt, 1);
+    result.repaired = true;
   }
   const next = lines.join('\n');
   if (next === text) {
