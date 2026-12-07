@@ -5,7 +5,8 @@
   "type": "module",
   "main": "lib/index.js",
   "exports": {
-    ".": "./lib/index.js"
+    ".": "./lib/index.js",
+    "./js-shell": "./lib/js-shell.js"
   },
   "license": "MIT",
   "peerDependencies": {

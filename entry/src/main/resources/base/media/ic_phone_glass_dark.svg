@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 52 52">
+  <defs>
+    <!-- 深色版的「液态玻璃」通话球：球体只有极淡的白雾，靠上缘镜面、左上高光、
+         右下内壁反射三层把玻璃体积做出来；话筒是白色，保证在 #101418 深底上清楚。 -->
+    <radialGradient id="glass" cx="34%" cy="24%" r="96%">
+      <stop offset="0" stop-color="#3DFFFFFF"/>
+      <stop offset="0.5" stop-color="#24FFFFFF"/>
+      <stop offset="0.88" stop-color="#1AFFFFFF"/>
+      <stop offset="1" stop-color="#12FFFFFF"/>
+    </radialGradient>
+    <radialGradient id="spec" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#FFFFFFFF"/>
+      <stop offset="0.45" stop-color="#C4FFFFFF"/>
+      <stop offset="1" stop-color="#00FFFFFF"/>
+    </radialGradient>
+    <radialGradient id="bounce" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#5CFFFFFF"/>
+      <stop offset="0.6" stop-color="#26FFFFFF"/>
+      <stop offset="1" stop-color="#00FFFFFF"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.6"/>
+      <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <circle cx="26" cy="26" r="25.2" fill="url(#glass)"/>
+  <circle cx="26" cy="26" r="25.1" fill="none" stroke="#7AFFFFFF" stroke-width="1.1"/>
+  <circle cx="26" cy="26" r="23.4" fill="none" stroke="#33FFFFFF" stroke-width="1"/>
+
+  <ellipse cx="30.4" cy="39.6" rx="9.4" ry="4.4" fill="url(#bounce)"/>
+  <path d="M6.2 15.4a21.4 21.4 0 0 1 35.4-4.6 23 23 0 0 0-33.6 7.4z" fill="url(#rim)" opacity="0.7"/>
+
+  <g transform="rotate(-28 16.6 13.6)">
+    <ellipse cx="16.6" cy="13.6" rx="6.6" ry="4.4" fill="url(#spec)"/>
+  </g>
+  <g transform="rotate(-28 14.6 11.8)">
+    <ellipse cx="14.6" cy="11.8" rx="2.5" ry="1.6" fill="#FFFFFF" opacity="0.97"/>
+    <ellipse cx="14" cy="11.5" rx="1" ry="0.7" fill="#FFFFFF"/>
+  </g>
+
+  <g transform="translate(12 12) scale(1.1667)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"
+          stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="3"/>
+    <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"
+          stroke="#FFFFFF" stroke-width="2"/>
+  </g>
+</svg>

@@ -12,10 +12,15 @@
  */
 
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+
+// 授权根的持久化默认落在 `<DSH_HOME>/ohos-granted-roots.json`。测试必须把 DSH_HOME
+// 指进临时目录：服务的构造器会调 loadGrantedRoots()（storeFile 被重置回默认文件），
+// 不隔离的话真实用户文件会被测试读写/污染，测试自己也会被上一次的残留干扰。
+process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-ohos-smoke-home-'))
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -310,15 +315,23 @@ function fakeReq(method, body) {
   }
 }
 
-await test('routes: 注册 5 条；未授权请求被 connection 拒绝', async () => {
+await test('routes: 注册完整；未授权请求被 connection 拒绝', async () => {
   const picker2 = new picker.OhosDirectoryPicker(fakeCtx(), config)
   const ctx = routeCtx(undefined)
   picker.registerPickerRoutes(ctx, picker2)
   assert.deepEqual([...ctx.routes.keys()].sort(), [
     '/_ohos/picker/create',
+    '/_ohos/picker/export-file',
+    '/_ohos/picker/import',
     '/_ohos/picker/list',
+    '/_ohos/picker/mirror-export',
+    '/_ohos/picker/mirror-files',
+    '/_ohos/picker/mirror-import',
+    '/_ohos/picker/mirror-remove',
+    '/_ohos/picker/mirrors',
     '/_ohos/picker/permission',
     '/_ohos/picker/permission/request',
+    '/_ohos/picker/pick-folder',
     '/_ohos/picker/roots',
   ])
 
@@ -493,6 +506,207 @@ await test('permission(): 设备没有该目录时报 missing，而不是「未�
   assert.ok(listFailure !== null)
   assert.equal(listFailure.missing, true)
   assert.equal(listFailure.permissionRequired, undefined)
+})
+
+await test('POST import: 透传宿主 fs.pickFiles；取消不算失败，宿主未实现才是失败', async () => {
+  bridgeState.fail = false
+  const service = new picker.OhosDirectoryPicker(fakeCtx(), config)
+  const importCtx = routeCtx(undefined)
+  picker.registerPickerRoutes(importCtx, service)
+
+  bridgeState.pickFiles = {
+    ok: true,
+    dir: join(workspace, 'imports'),
+    cancelled: false,
+    files: [{ name: 'a.pdf', path: join(workspace, 'imports', 'a.pdf'), size: 2939616 }],
+  }
+  const okReq = fakeReq('POST', { maxCount: 5 })
+  const okRes = fakeRes()
+  const okPending = importCtx.routes.get('/_ohos/picker/import')(okReq, okRes)
+  okReq.emitBody()
+  await okPending
+  const okBody = JSON.parse(okRes.body)
+  assert.equal(okBody.ok, true)
+  assert.equal(okBody.cancelled, false)
+  assert.equal(okBody.files[0].name, 'a.pdf')
+  const call = bridgeState.invocations.at(-1)
+  assert.equal(call.name, 'fs.pickFiles')
+  assert.equal(call.args.maxCount, 5)
+
+  bridgeState.pickFiles = { ok: true, dir: join(workspace, 'imports'), cancelled: true, files: [] }
+  const cancelReq = fakeReq('POST', {})
+  const cancelRes = fakeRes()
+  const cancelPending = importCtx.routes.get('/_ohos/picker/import')(cancelReq, cancelRes)
+  cancelReq.emitBody()
+  await cancelPending
+  const cancelBody = JSON.parse(cancelRes.body)
+  assert.equal(cancelBody.ok, true, '用户取消不是错误')
+  assert.equal(cancelBody.cancelled, true)
+
+  bridgeState.pickFiles = null
+  const failReq = fakeReq('POST', {})
+  const failRes = fakeRes()
+  const failPending = importCtx.routes.get('/_ohos/picker/import')(failReq, failRes)
+  failReq.emitBody()
+  await failPending
+  const failBody = JSON.parse(failRes.body)
+  assert.equal(failBody.ok, false)
+  assert.equal(failBody.error.code, 'import-failed')
+
+  bridgeState.pickFiles = null
+  bridgeState.fail = false
+})
+
+await test('granted roots: 落盘后重启能恢复位置，但权限仍要现场复核', async () => {
+  const grantedDir = mkdtempSync(join(tmpdir(), 'dsh-ohos-granted-'))
+  const storeFile = join(mkdtempSync(join(tmpdir(), 'dsh-ohos-granted-store-')), picker.GRANTED_ROOTS_FILE_NAME)
+
+  picker.configureGrantedRoots({ file: storeFile })
+  const root = picker.registerGrantedRoot(grantedDir)
+  assert.ok(root !== undefined, '登记成功')
+  assert.equal(root.readOnly, true)
+  assert.ok(existsSync(storeFile), '写入了持久化文件')
+  const saved = JSON.parse(readFileSync(storeFile, 'utf8'))
+  assert.equal(saved.roots.length, 1)
+  assert.equal(saved.roots[0].path, resolve(grantedDir))
+
+  // 模拟进程重启：清内存再 load，位置应恢复。
+  picker.clearGrantedRoots({ persist: false })
+  assert.equal(picker.grantedRootList().length, 0)
+  const restored = picker.loadGrantedRoots()
+  assert.equal(restored.length, 1)
+  assert.equal(restored[0].path, resolve(grantedDir))
+  assert.equal(restored[0].readOnly, true)
+
+  // 目录可读时，围栏认它（`kind: 'granted'`），且 `permission()` 报「已授予（只读）」。
+  const readable = await picker.fencePath(resolve(grantedDir), picker.resolveRoots({ sandboxRoot: workspace, userRoot }, process.env).concat(picker.grantedRootList()))
+  assert.equal(readable.root.kind, 'granted')
+
+  const tempService = new picker.OhosDirectoryPicker(fakeCtx(), { sandboxRoot: workspace, userRoot, persistGrantedRoots: false })
+  const grantedState = await tempService.permission(restored[0].id)
+  assert.equal(grantedState.granted, true)
+  assert.equal(grantedState.result, 'granted')
+  assert.equal(grantedState.readOnly, true)
+
+  // 目录不存在时不能假装已授权。
+  const missingRoot = picker.registerGrantedRoot(join(grantedDir, 'not-there'))
+  assert.ok(missingRoot !== undefined)
+  const missingState = await tempService.permission(missingRoot.id)
+  assert.equal(missingState.granted, null)
+  assert.equal(missingState.result, 'missing')
+
+  // 忘了它 → 文件里也清掉。
+  assert.equal(picker.forgetGrantedRoot(missingRoot.id), true)
+  assert.equal(picker.forgetGrantedRoot(missingRoot.id), false)
+  assert.equal(JSON.parse(readFileSync(storeFile, 'utf8')).roots.length, 1)
+
+  picker.clearGrantedRoots({ persist: false })
+  picker.configureGrantedRoots({ file: '' })
+  rmSync(grantedDir, { recursive: true, force: true })
+})
+
+await test('mirror: 导入登记为可写根、取消不登记、清单/文件/导出/废弃逐路由', async () => {
+  bridgeState.fail = false
+  bridgeState.mirror = null
+  const mirrorStore = join(mkdtempSync(join(tmpdir(), 'dsh-ohos-mirror-store-')), picker.GRANTED_ROOTS_FILE_NAME)
+  picker.configureGrantedRoots({ file: mirrorStore })
+  picker.clearGrantedRoots({ persist: false })
+
+  // 构造器会调 loadGrantedRoots()：不显式给 grantedRootsFile 的话 storeFile 会被重置回
+  // <DSH_HOME> 默认文件（生产里这是「开机恢复」的本意），这里钉在测试自己的 store 上。
+  const service = new picker.OhosDirectoryPicker(fakeCtx(), { ...config, grantedRootsFile: mirrorStore })
+  const ctx = routeCtx(undefined)
+  picker.registerPickerRoutes(ctx, service)
+
+  // POST 路由都会读请求体：不走 emitBody 的话 readBody 永远不落定（测试会挂）。
+  const post = async (path, body) => {
+    const req = fakeReq('POST', body)
+    const res = fakeRes()
+    const pending = ctx.routes.get(path)(req, res)
+    req.emitBody()
+    await pending
+    return res
+  }
+
+  // —— mirror-import：成功 → 副本目录登记为**可写**额外根（真机上出过只读的坑，钉住）
+  const mirrorDir = join(workspace, 'mirrors', 'Demo-1796090557796')
+  mkdirSync(mirrorDir, { recursive: true })
+  bridgeState.mirror = { ok: true, cancelled: false, action: 'import', dir: mirrorDir, name: 'Demo', files: 3, bytes: 128 }
+  const importRes = await post('/_ohos/picker/mirror-import', {})
+  const importBody = JSON.parse(importRes.body)
+  assert.equal(importBody.ok, true)
+  const importCall = bridgeState.invocations.at(-1)
+  assert.equal(importCall.name, 'fs.mirror')
+  assert.deepEqual(importCall.args, { action: 'import' })
+  const registered = picker.grantedRootList().find((root) => root.path === resolve(mirrorDir))
+  assert.ok(registered !== undefined, '镜像目录被登记为额外根')
+  assert.equal(registered.readOnly, false, '沙箱副本必须可写，否则模型改完写不进镜像')
+  assert.equal(JSON.parse(readFileSync(mirrorStore, 'utf8')).roots[0].readOnly, false)
+
+  // —— 用户取消：不算失败，但也不登记
+  bridgeState.mirror = { ok: true, cancelled: true, action: 'import' }
+  const cancelRes = await post('/_ohos/picker/mirror-import', {})
+  assert.equal(JSON.parse(cancelRes.body).cancelled, true)
+  assert.equal(picker.grantedRootList().length, 1, '取消不新增根')
+
+  // —— 宿主没实现 fs.mirror：报 mirror-failed，不写错状态
+  bridgeState.mirror = null
+  const noBridgeRes = await post('/_ohos/picker/mirror-import', {})
+  assert.equal(JSON.parse(noBridgeRes.body).error.code, 'mirror-failed')
+
+  // —— mirrors：透传宿主 list
+  bridgeState.mirror = { ok: true, mirrors: [{ slug: 'Demo-1796090557796', dir: mirrorDir, files: 3, bytes: 128 }] }
+  const mirrorsRes = await post('/_ohos/picker/mirrors', {})
+  assert.equal(JSON.parse(mirrorsRes.body).mirrors[0].slug, 'Demo-1796090557796')
+  assert.deepEqual(bridgeState.invocations.at(-1).args, { action: 'list' })
+
+  // —— mirror-files：缺参 400；slug / root 两种入参都透传
+  const filesRes = await post('/_ohos/picker/mirror-files', {})
+  assert.equal(filesRes.statusCode, 400)
+  bridgeState.mirror = { ok: true, action: 'files', slug: 'Demo-1796090557796', files: [{ rel: 'a.txt', bytes: 17 }] }
+  const filesOkRes = await post('/_ohos/picker/mirror-files', { slug: 'Demo-1796090557796' })
+  assert.deepEqual(bridgeState.invocations.at(-1).args, { action: 'files', slug: 'Demo-1796090557796' })
+  const rootFilesRes = await post('/_ohos/picker/mirror-files', { root: 'home' })
+  assert.deepEqual(bridgeState.invocations.at(-1).args, { action: 'files', root: 'home' })
+
+  // —— mirror-export：缺 slug 400，否则透传
+  const exportRes = await post('/_ohos/picker/mirror-export', {})
+  assert.equal(exportRes.statusCode, 400)
+  bridgeState.mirror = { ok: true, action: 'export', savedUri: 'file://docs/x/Demo.zip' }
+  const exportOkRes = await post('/_ohos/picker/mirror-export', { slug: 'Demo-1796090557796' })
+  assert.deepEqual(bridgeState.invocations.at(-1).args, { action: 'export', slug: 'Demo-1796090557796' })
+
+  // —— mirror-remove：成功后连额外根一起注销（否则侧栏留一个指向空目录的工作区）
+  bridgeState.mirror = { ok: true, action: 'remove', dir: mirrorDir }
+  const removeRes = await post('/_ohos/picker/mirror-remove', { slug: 'Demo-1796090557796' })
+  assert.equal(JSON.parse(removeRes.body).ok, true)
+  assert.equal(picker.grantedRootList().length, 0, '废弃镜像后其额外根被注销')
+  assert.equal(JSON.parse(readFileSync(mirrorStore, 'utf8')).roots.length, 0)
+
+  // —— export-file：缺 path 400，其余透传
+  const exportFileRes = await post('/_ohos/picker/export-file', {})
+  assert.equal(exportFileRes.statusCode, 400)
+  bridgeState.mirror = { ok: true, action: 'export-file', fileName: 'a.txt', savedUri: 'file://docs/x/a.txt' }
+  const exportFileOkRes = await post('/_ohos/picker/export-file', { path: 'mirrors/Demo/a.txt', root: 'mirror' })
+  assert.deepEqual(bridgeState.invocations.at(-1).args, { action: 'export-file', path: 'mirrors/Demo/a.txt', root: 'mirror' })
+
+  // —— 四个新路由都要求 POST
+  for (const [path, label] of [
+    ['/_ohos/picker/mirror-files', 'mirror-files'],
+    ['/_ohos/picker/mirror-export', 'mirror-export'],
+    ['/_ohos/picker/mirror-remove', 'mirror-remove'],
+    ['/_ohos/picker/export-file', 'export-file'],
+  ]) {
+    const req = fakeReq('GET', {})
+    const res = fakeRes()
+    await ctx.routes.get(path)(req, res)
+    assert.equal(res.statusCode, 405, `${label} 只允许 POST`)
+  }
+
+  bridgeState.mirror = null
+  picker.clearGrantedRoots({ persist: false })
+  picker.configureGrantedRoots({ file: '' })
+  rmSync(mirrorDir, { recursive: true, force: true })
 })
 
 rmSync(workspace, { recursive: true, force: true })
