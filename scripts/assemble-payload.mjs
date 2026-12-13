@@ -816,7 +816,7 @@ function assertNoLinks(stage) {
 /** 待装配的输入是否成立；不成立时给出下一步命令。 */
 function assertDeployInputs() {
   if (!existsSync(resolve(DSH_ROOT, 'package.json'))) {
-    fail(2, `上游未找到：${DSH_ROOT}`, 'git clone --branch dsh-v0.2.2-rc.3 https://github.com/deepseek-ai/deepseek-harness.git ../deepseek-harness');
+    fail(2, `上游未找到：${DSH_ROOT}`, 'git clone --branch dsh-v0.3.0-rc.1 https://github.com/deepseek-ai/deepseek-harness.git ../deepseek-harness');
   }
   const cliBin = resolve(DSH_ROOT, 'apps/cli/lib/bin.js');
   const sampleLib = resolve(DSH_ROOT, 'packages/core/agent/lib/index.js');

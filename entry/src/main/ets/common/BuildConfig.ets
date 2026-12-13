@@ -30,4 +30,4 @@ export const NODE_MODE: string = 'compat';
  * 它只改变 Node 的 `flags` 字符串，不新增设置项、不改网关与围栏语义（见
  * `specs/204-plugin-git/spec.md` FR-204-050/051）。
  */
-export const INSPECT_PORT: number = 0;
+export const INSPECT_PORT: number = 19229;
