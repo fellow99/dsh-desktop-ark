@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const UPSTREAM = resolve(ROOT, '..', 'deepseek-harness');
-const EXPECTED_TAG = 'dsh-v0.3.0-rc.1';
+const EXPECTED_TAG = 'dsh-v0.3.0-rc.2';
 
 const problems = [];
 const notes = [];
