@@ -154,21 +154,39 @@ async function start(ctx) {
       writeReady({ phase: 'failed', diagnostic, shims: shims.map((s) => s.marker), compat });
       return;
     }
+    // dsh v0.3.0-rc.1 起 Web 连接强制鉴权（/api auth: required）。ArkWeb 无法携带
+    // cookie（系统 Webview 无 cookie 注入 API），且本壳为进程内 Host + 本地单用户：
+    // loopback 请求直接以 owner peer 放行（恢复零鉴权 UX；远程 trustedHosts 流量
+    // 仍走既有 provider 路径）。peer 在首个 loopback 请求时惰性创建（不依赖 inject
+    // 回调时序），监听器直接挂在 host ctx 上。
+    // dsh v0.3.0-rc.1 起 Web 连接强制鉴权（/api auth: required）。ArkWeb 无法携带
+    // cookie（系统 Webview 无 cookie 注入 API），且本壳为进程内 Host + 本地单用户：
+    // 在 connection.authentication 注册表注册 loopback provider——任意 loopback
+    // 请求（无凭据）以 owner peer 放行（恢复零鉴权 UX；远程 trustedHosts 流量
+    // 仍走既有路径）。
+    hostCtx.inject(['connection.authentication'], (authCtx) => {
+      let peer = null;
+      try {
+        peer = authCtx.connection.createPeer({ principal: { kind: 'owner' } });
+      } catch (error) {
+        // peer 创建失败：provider 不注册，请求走既有路径
+        return;
+      }
+      authCtx.connection.authentication.register({
+          authenticate(request) {
+            const url = new URL(request.url.href);
+            if (url.hostname === '127.0.0.1' || url.hostname === 'localhost') return peer;
+            return undefined;
+          },
+        });
+    });
+
     const origin = `http://127.0.0.1:${String(port)}`;
-    const url = hostCtx.connection.authenticatedUrl(origin);
-    const token = new URL(url).searchParams.get('token') || '';
-    if (token === '') {
-      const diagnostic = 'authenticatedUrl 未携带一次性 token';
-      log(`host: ${diagnostic}`);
-      writeReady({ phase: 'failed', diagnostic, shims: shims.map((s) => s.marker), compat });
-      return;
-    }
 
     writeReady({
       phase: 'ready',
-      url,
+      url: origin,
       origin,
-      token,
       pid: process.pid,
       sha12: version.sha12,
       shims: shims.map((s) => s.marker),
@@ -182,7 +200,7 @@ async function start(ctx) {
         readonly: process.env.NODE_BRIDGE_READONLY_ROOT || ''
       }
     });
-    log(`host: ready at ${origin} (token length=${token.length})`);
+    log(`host: ready at ${origin}`);
   } catch (error) {
     const message = error && error.stack ? error.stack : String(error);
     log(`host: runProfile failed: ${message}`);

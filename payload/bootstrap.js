@@ -19,6 +19,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
+
 const ASSET_DIR = __dirname;
 const PAYLOAD_ROOT = process.env.NODE_BRIDGE_PAYLOAD_ROOT || path.join(process.env.HOME || '/', 'payload');
 const READONLY_ROOT = process.env.NODE_BRIDGE_READONLY_ROOT || '';

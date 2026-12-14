@@ -168,10 +168,6 @@ export class DshRuntime {
         this.fail(runtime, `服务未就绪（phase=${ready.phase ?? 'unknown'}）`);
         return;
       }
-      if (ready.token === undefined || ready.token === '') {
-        this.fail(runtime, '公告缺少一次性 token（拒绝把无凭据 URL 交给页面）');
-        return;
-      }
 
       const reachable: boolean = await Probe.waitFor(
         ready.origin ?? ready.url,

@@ -371,7 +371,7 @@ function collectGitRuntime(stage) {
 const PNPM_VERSION = '10.34.6';
 
 // ── 201-dsh-market：内置插件市场 ────────────────────────────────────────────────────
-const DSH_MARKET_VERSION = '1.73.19';
+const DSH_MARKET_VERSION = '1.88.1';
 const MARKET_ROOT = resolve(ROOT, '../dsh-market');
 
 /** 删掉 pnpm 引擎里非目标平台的产物（copy 导入法不会加载它们），只控体积。 */
