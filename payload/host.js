@@ -136,6 +136,33 @@ async function start(ctx) {
     appBoot.reportSkippedBundles('dsh', profile);
     log(`host: profile loaded from ${projectDir}`);
 
+    // dsh v0.3.0-rc.1 起 Web 连接强制鉴权。authentication-token 插件（已在 web-app
+    // bundle）贡献带一次性 token 的入口 URL。在 boot 前 monkey-patch emit 捕获。
+    let tokenizedUrl = null;
+    let origEmit = null;
+    let ContextProto = null;
+    try {
+      const cordisUrl = pathToFileURL(path.join(runRoot, 'node_modules', '@deepseek-ai', 'cordis', 'lib', 'index.js')).href;
+      const cordisModule = await import(cordisUrl);
+      const ContextProto = cordisModule.Context ?? cordisModule.default?.Context;
+      if (ContextProto?.prototype?.emit) {
+        origEmit = ContextProto.prototype.emit;
+        ContextProto.prototype.emit = function (service, eventName, ...args) {
+          if (eventName === 'webserver/entry-url' && Array.isArray(args[1])) {
+            for (const entry of args[1]) {
+              if (entry.open && entry.url && entry.url.includes('token=')) {
+                tokenizedUrl = entry.url;
+                break;
+              }
+            }
+          }
+          return origEmit.call(this, service, eventName, ...args);
+        };
+      }
+    } catch (error) {
+      log(`[host] cordis emit patch skipped: ${error.message ?? error}`);
+    }
+
     const application = profileBoot.runProfile({
       environment: appBoot.loadLayeredEnv('dsh'),
       profile: 'ohos',
@@ -145,6 +172,8 @@ async function start(ctx) {
     });
 
     const { ctx: hostCtx } = await application;
+    // 恢复 emit
+    if (ContextProto && origEmit) ContextProto.prototype.emit = origEmit;
     // 上游只提供 loopback 端口（dsh-web-app 的 localWebUrl 口径就是 http://127.0.0.1:<port>）；
     // 不要臆造 `webServer.protocol` 之类的字段（不存在 → `Invalid URL`）。
     const port = hostCtx.webServer.port;
@@ -154,38 +183,12 @@ async function start(ctx) {
       writeReady({ phase: 'failed', diagnostic, shims: shims.map((s) => s.marker), compat });
       return;
     }
-    // dsh v0.3.0-rc.1 起 Web 连接强制鉴权（/api auth: required）。ArkWeb 无法携带
-    // cookie（系统 Webview 无 cookie 注入 API），且本壳为进程内 Host + 本地单用户：
-    // loopback 请求直接以 owner peer 放行（恢复零鉴权 UX；远程 trustedHosts 流量
-    // 仍走既有 provider 路径）。peer 在首个 loopback 请求时惰性创建（不依赖 inject
-    // 回调时序），监听器直接挂在 host ctx 上。
-    // dsh v0.3.0-rc.1 起 Web 连接强制鉴权（/api auth: required）。ArkWeb 无法携带
-    // cookie（系统 Webview 无 cookie 注入 API），且本壳为进程内 Host + 本地单用户：
-    // 在 connection.authentication 注册表注册 loopback provider——任意 loopback
-    // 请求（无凭据）以 owner peer 放行（恢复零鉴权 UX；远程 trustedHosts 流量
-    // 仍走既有路径）。
-    hostCtx.inject(['connection.authentication'], (authCtx) => {
-      let peer = null;
-      try {
-        peer = authCtx.connection.createPeer({ principal: { kind: 'owner' } });
-      } catch (error) {
-        // peer 创建失败：provider 不注册，请求走既有路径
-        return;
-      }
-      authCtx.connection.authentication.register({
-          authenticate(request) {
-            const url = new URL(request.url.href);
-            if (url.hostname === '127.0.0.1' || url.hostname === 'localhost') return peer;
-            return undefined;
-          },
-        });
-    });
-
     const origin = `http://127.0.0.1:${String(port)}`;
+    const url = tokenizedUrl ?? origin;
 
     writeReady({
       phase: 'ready',
-      url: origin,
+      url,
       origin,
       pid: process.pid,
       sha12: version.sha12,
