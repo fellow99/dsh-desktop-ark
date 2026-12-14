@@ -15,6 +15,35 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { createRequire } = require('node:module');
 
+/** capture-entry 插件源码（捕获 tokenized 入口 URL；启动期物化为 profile 插件）。 */
+const CAPTURE_PLUGINSource = `'use strict'
+const fs = require('node:fs')
+exports.name = 'capture-entry'
+exports.apply = function apply(ctx) {
+  const outPath = process.env.DSH_CAPTURE_ENTRY
+  if (!outPath || !ctx?.on) return
+  try {
+    ctx.on('webserver/entry-url', (_url, entries) => {
+      for (const entry of entries) {
+        if (entry.open && entry.url && entry.url.includes('token=')) {
+          try { fs.writeFileSync(outPath, JSON.stringify({ url: entry.url })) } catch { /* 回落 */ }
+          return
+        }
+      }
+    })
+  } catch { /* 注册失败：回落 origin */ }
+}
+`
+
+/** capture-entry patch YAML（insert 插件行）。 */
+const CAPTURE_PATCH_Yaml = [
+  '- insert:',
+  '    - id: capture-entry',
+  "      name: '@dsh-ohos/capture-entry-shim'",
+  '      config: {}',
+  '',
+].join('\n')
+
 /**
  * @param {{
  *   runRoot: string,
@@ -137,43 +166,44 @@ async function start(ctx) {
     log(`host: profile loaded from ${projectDir}`);
 
     // dsh v0.3.0-rc.1 起 Web 连接强制鉴权。authentication-token 插件（已在 web-app
-    // bundle）贡献带一次性 token 的入口 URL。在 boot 前 monkey-patch emit 捕获。
-    let tokenizedUrl = null;
-    let origEmit = null;
-    let ContextProto = null;
+    // bundle）贡献带一次性 token 的入口 URL。capture-entry 插件（host-only：
+    // 经 ctx.on 捕获该 URL，写入 captured-entry.json。
+    const capturePluginDir = path.join(projectDir, 'node_modules', '@dsh-ohos', 'capture-entry-shim');
+    const capturePatchFile = path.join(projectDir, 'capture-entry.patch.yml');
     try {
-      const cordisUrl = pathToFileURL(path.join(runRoot, 'node_modules', '@deepseek-ai', 'cordis', 'lib', 'index.js')).href;
-      const cordisModule = await import(cordisUrl);
-      const ContextProto = cordisModule.Context ?? cordisModule.default?.Context;
-      if (ContextProto?.prototype?.emit) {
-        origEmit = ContextProto.prototype.emit;
-        ContextProto.prototype.emit = function (service, eventName, ...args) {
-          if (eventName === 'webserver/entry-url' && Array.isArray(args[1])) {
-            for (const entry of args[1]) {
-              if (entry.open && entry.url && entry.url.includes('token=')) {
-                tokenizedUrl = entry.url;
-                break;
-              }
-            }
-          }
-          return origEmit.call(this, service, eventName, ...args);
-        };
-      }
+      fs.mkdirSync(capturePluginDir, { recursive: true });
+      fs.writeFileSync(path.join(capturePluginDir, 'index.js'), require('node:fs').readFileSync(require('node:path').join(__dirname, 'capture-entry.js'), 'utf8'));
+      fs.writeFileSync(path.join(capturePluginDir, 'package.json'), JSON.stringify({
+        name: '@dsh-ohos/capture-entry-shim',
+        version: '1.0.0',
+        main: 'index.js',
+        exports: { '.': { default: './index.js' } },
+      }));
+      fs.writeFileSync(capturePatchFile, CAPTURE_PATCH_Yaml);
+      process.env.DSH_CAPTURE_ENTRY = path.join(projectDir, 'captured-entry.json');
     } catch (error) {
-      log(`[host] cordis emit patch skipped: ${error.message ?? error}`);
+      log(`host: capture-entry 物化失败（回落 origin）: ${error.message ?? error}`);
     }
 
     const application = profileBoot.runProfile({
       environment: appBoot.loadLayeredEnv('dsh'),
       profile: 'ohos',
       resolvedProfile: { profile, installAnchor: dshManifest },
-      patchFiles: userPatch !== '' && fs.existsSync(userPatch) ? [userPatch] : [],
+      patchFiles: (userPatch !== '' && fs.existsSync(userPatch) ? [userPatch] : [])
+        .concat(fs.existsSync(capturePatchFile) ? [capturePatchFile] : []),
       args: ['--no-open', '--host', '127.0.0.1', '--port', '0']
     });
 
     const { ctx: hostCtx } = await application;
-    // 恢复 emit
-    if (ContextProto && origEmit) ContextProto.prototype.emit = origEmit;
+    // 读取 capture-entry 捕获的 tokenized URL（无则回落 origin）
+    let tokenizedUrl = null;
+    try {
+      const captured = path.join(projectDir, 'captured-entry.json');
+      if (fs.existsSync(captured)) {
+        const parsed = JSON.parse(fs.readFileSync(captured, 'utf8'));
+        if (parsed?.url?.includes('token=')) tokenizedUrl = parsed.url;
+      }
+    } catch { /* 回落 origin */ }
     // 上游只提供 loopback 端口（dsh-web-app 的 localWebUrl 口径就是 http://127.0.0.1:<port>）；
     // 不要臆造 `webServer.protocol` 之类的字段（不存在 → `Invalid URL`）。
     const port = hostCtx.webServer.port;

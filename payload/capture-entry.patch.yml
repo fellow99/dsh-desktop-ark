@@ -1,0 +1,4 @@
+- insert:
+    - id: capture-entry
+      name: '@dsh-ohos/capture-entry-shim'
+      config: {}
