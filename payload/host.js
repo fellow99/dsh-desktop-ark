@@ -160,11 +160,6 @@ async function start(ctx) {
     return;
   }
 
-  try {
-    const profile = appBoot.loadProfileDirectory('dsh', projectDir, dshManifest);
-    appBoot.reportSkippedBundles('dsh', profile);
-    log(`host: profile loaded from ${projectDir}`);
-
     // dsh v0.3.0-rc.1 起 Web 连接强制鉴权。authentication-token 插件（已在 web-app
     // bundle）贡献带一次性 token 的入口 URL。capture-entry 插件（host-only：
     // 经 ctx.on 捕获该 URL，写入 captured-entry.json。
@@ -185,6 +180,11 @@ async function start(ctx) {
       log(`host: capture-entry 物化失败（回落 origin）: ${error.message ?? error}`);
     }
 
+  try {
+    const profile = appBoot.loadProfileDirectory('dsh', projectDir, dshManifest);
+    appBoot.reportSkippedBundles('dsh', profile);
+    log(`host: profile loaded from ${projectDir}`);
+
     const application = profileBoot.runProfile({
       environment: appBoot.loadLayeredEnv('dsh'),
       profile: 'ohos',
@@ -195,15 +195,34 @@ async function start(ctx) {
     });
 
     const { ctx: hostCtx } = await application;
-    // 读取 capture-entry 捕获的 tokenized URL（无则回落 origin）
+    // dsh v0.3.0-rc.1 起 Web 连接强制鉴权：authentication-token 插件在 web-app
+    // bundle 内贡献带一次性 token 的入口 URL（webserver/entry-url 事件）。订阅时机：
+    // 事件在 loader settled 后 emit（announceReady），可能与 await application 完成先后不定，
+    // 故同时用「事件订阅 + 文件轮询」双保险拿 tokenized URL。
     let tokenizedUrl = null;
+    const captured = path.join(projectDir, 'captured-entry.json');
     try {
-      const captured = path.join(projectDir, 'captured-entry.json');
       if (fs.existsSync(captured)) {
         const parsed = JSON.parse(fs.readFileSync(captured, 'utf8'));
         if (parsed?.url?.includes('token=')) tokenizedUrl = parsed.url;
       }
     } catch { /* 回落 origin */ }
+    try {
+      // 事件是 service-scoped（web-app 用 ctx.emit(ctx.webServer, ...) 发出），
+      // 订阅必须挂在 webServer 服务的 ctx 上（ctx.inject），app 级 ctx.on 收不到。
+      hostCtx.inject(['webServer'], (webCtx) => {
+        webCtx.on('webserver/entry-url', (_url, entries) => {
+          for (const entry of entries) {
+            if (entry.open && entry.url && entry.url.includes('token=')) {
+              try { fs.writeFileSync(captured, JSON.stringify({ url: entry.url })) } catch { /* 忽略 */ }
+              tokenizedUrl = entry.url;
+            }
+          }
+        })
+      })
+    } catch (e) {
+      log(`host: webserver/entry-url 订阅失败（回落 origin）: ${e && e.message ? e.message : String(e)}`)
+    }
     // 上游只提供 loopback 端口（dsh-web-app 的 localWebUrl 口径就是 http://127.0.0.1:<port>）；
     // 不要臆造 `webServer.protocol` 之类的字段（不存在 → `Invalid URL`）。
     const port = hostCtx.webServer.port;
@@ -212,6 +231,18 @@ async function start(ctx) {
       log(`host: ${diagnostic}`);
       writeReady({ phase: 'failed', diagnostic, shims: shims.map((s) => s.marker), compat });
       return;
+    }
+    // 竞态兜底：emit（announceReady，loader settled 后）可能晚于 await application 返回，
+    // 轮询捕获文件最多 8s，确保拿到带 token 的 URL 再写 ready.json。
+    const deadline = Date.now() + 8000;
+    while (tokenizedUrl === null && Date.now() < deadline) {
+      try {
+        if (fs.existsSync(captured)) {
+          const parsed = JSON.parse(fs.readFileSync(captured, 'utf8'));
+          if (parsed?.url?.includes('token=')) tokenizedUrl = parsed.url;
+        }
+      } catch { /* 重试 */ }
+      if (tokenizedUrl === null) await new Promise((r) => setTimeout(r, 250));
     }
     const origin = `http://127.0.0.1:${String(port)}`;
     const url = tokenizedUrl ?? origin;
