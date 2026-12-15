@@ -19,6 +19,9 @@ struct Index {
   private attached: boolean = false;
   private historyCleared: boolean = false;
   private pendingUrl: string = '';
+  // 主文档加载失败（ERR_CONNECTION_REFUSED：解包竞态下页面读到旧 ready.json 死端口）时的
+  // 有界重读次数：每次重读都会重新解析 ready.json + 探活 + 用新端口重载。
+  private loadRetries: number = 0;
 
   @State phase: string = LaunchPhase.IDLE;
   @State statusText: string = '正在启动…';
@@ -141,6 +144,23 @@ struct Index {
             console.warn(`[DSH_DESKTOP_ARK] 子资源加载失败（不影响页面）：${info} ${url}`);
             return;
           }
+          // ERR_CONNECTION_REFUSED：payload 重新解包（新 sha12）时页面可能先于探活读到
+          // 旧 ready.json 的死端口；重读一次（最多 2 次）拿到活端口即恢复，无需退出重开。
+          if (info.includes('ERR_CONNECTION_REFUSED') && this.loadRetries < 2) {
+            this.loadRetries += 1;
+            this.showOverlay = false;
+            this.detail = `端口未就绪，重试 ${this.loadRetries}/2…`;
+            const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+            this.runtime.launch(context, (snapshot: LaunchSnapshot): void => {
+              this.phase = snapshot.phase;
+              this.statusText = snapshot.message;
+              if (snapshot.url !== '') {
+                this.pendingUrl = snapshot.url;
+                this.loadPending();
+              }
+            });
+            return;
+          }
           this.detail = `页面加载失败：${info}`;
           this.showOverlay = true;
         })
@@ -149,6 +169,8 @@ struct Index {
           this.loadPending();
         })
         .onPageEnd((): void => {
+          // 页面加载成功：重置失败重试计数（后续偶发失败仍可重试）。
+          this.loadRetries = 0;
           // 只清一次：清掉启动页（boot.html），不打断 dsh 前端自身的回退栈。
           if (this.historyCleared) {
             return;
