@@ -5,8 +5,8 @@
 > The **official DeepSeek Harness (dsh) Web UI, unmodified**, running on HarmonyOS 2in1 / tablet inside the system **ArkWeb** — with the dsh Host on a **real Node.js runtime embedded in the same process**. No Electron, no bundled Chromium, no ArkUI rewrite.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-0.2.2-4D6BFE" alt="Version">
-  <img src="https://img.shields.io/badge/dsh-dsh--v0.2.2--rc.1-7C5CFF" alt="dsh version">
+  <img src="https://img.shields.io/badge/release-0.3.0-4D6BFE" alt="Version">
+  <img src="https://img.shields.io/badge/dsh-dsh--v0.3.0--rc.2-7C5CFF" alt="dsh version">
   <img src="https://img.shields.io/badge/HarmonyOS-API%2024-0A59F7" alt="HarmonyOS API 24">
   <img src="https://img.shields.io/badge/Node-v26.13.0-5FA04E" alt="Node 24.2.0">
   <img src="https://img.shields.io/badge/license-MIT-2EA44F" alt="MIT">
@@ -32,7 +32,7 @@ HarmonyOS gets **two independent editions** with the same shell architecture, th
 | Upstream dsh patches | **0** — profile + bundle layer + audited shims | 13 source patches |
 | Install requirement | none (JIT-free default) | JIT restricted permission (ACL) |
 | Package size | ≈88 MB | Electron-sized (hundreds of MB) |
-| Maturity | 0.2.2 — built (0.2.1 device-verified on HarmonyOS 6.1.0.135 / API 24) | 0.2.2 — built & signed (on-device re-verification pending; 0.2.0 baseline) |
+| Maturity | 0.3.0 — built (0.2.1 device-verified on HarmonyOS 6.1.0.135 / API 24) | 0.3.0 — built & signed (on-device re-verification pending; 0.2.0 baseline) |
 
 Neither replaces the other: the Electron edition buys maximum desktop fidelity at the cost of a bundled Chromium and JIT; this edition buys a small payload and a permission-free install at the cost of covering platform gaps in the shim layer.
 
@@ -54,7 +54,7 @@ The complete matrix — every capability, both editions side by side, with root 
 
 ## Status
 
-`0.2.2` (`versionCode` 202) — **built** for dsh-v0.2.2-rc.3 on Node 26.13.0 (on-device verification pending; 0.2.1 device-verified on HarmonyOS 6.1.0.135 / API 24, 2in1): installs with zero ACLs, the payload self-extracts and reports `ready`, all shims install, `node:sqlite`/FTS5 available, text and image conversations, workspace picker across the three roots, git clone (public and intranet), and the branded window (checked through the WebView debugger). Known gaps and their fix points are listed in the capability inventory above.
+`0.3.0` (`versionCode` 300) — **built** for dsh-v0.3.0-rc.2 on Node 26.13.0 (on-device verification pending; 0.2.1 device-verified on HarmonyOS 6.1.0.135 / API 24, 2in1): installs with zero ACLs, the payload self-extracts and reports `ready`, all shims install, `node:sqlite`/FTS5 available, text and image conversations, workspace picker across the three roots, git clone (public and intranet), and the branded window (checked through the WebView debugger). Known gaps and their fix points are listed in the capability inventory above.
 
 ## Build
 
