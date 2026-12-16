@@ -38,6 +38,9 @@ export class Constants {
   static readonly READY_FILE: string = 'ready.json';
   static readonly APP_LOG: string = 'app.log';
 
+  /** 目录选择探针的取证文件（`filesDir` 下，跨载荷切换保留） */
+  static readonly PICK_FOLDER_TRACE: string = 'pick-folder-trace.jsonl';
+
   /** 四主目录之一：沙箱工作区 */
   static readonly SANDBOX_WORKSPACE: string = 'workspace';
 
@@ -74,6 +77,15 @@ export class Constants {
 
   static appLogPath(context: common.Context): string {
     return Constants.payloadRoot(context) + '/' + Constants.APP_LOG;
+  }
+
+  /**
+   * 目录选择探针的取证文件（jsonl，只追加）。
+   *
+   * 与 `app.log` 分开放：那份日志由 Node 侧持有并会被载荷切换清理，探针结果要跨重启留下来。
+   */
+  static pickFolderTracePath(context: common.Context): string {
+    return context.filesDir + '/' + Constants.PICK_FOLDER_TRACE;
   }
 
   static workspaceRoot(context: common.Context): string {

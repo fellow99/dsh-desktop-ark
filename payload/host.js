@@ -6,7 +6,7 @@
  *   1) 从运行根解析上游包（`createRequire` 指向 `@deepseek-ai/dsh/package.json`）；
  *   2) `loadProfileDirectory` 载入 `<runRoot>/profiles/ohos`（用户 patch 来自 `$DSH_HOME/user-patch.yml`）；
  *   3) `runProfile` 启动 Web 应用（`--host 127.0.0.1 --port 0 --no-open`）；
- *   4) 用 `ctx.connection.authenticatedUrl()` 上报带一次性 token 的入口 URL。
+ *   4) 通过 `webserver/entry-url` 事件收集带一次性 token 的入口 URL 并上报。
  *
  * 失败时不抛给 bootstrap（那会被当作致命错误），而是写 `ready.json` 的失败态。
  */
@@ -473,6 +473,8 @@ async function start(ctx) {
     });
 
     const { ctx: hostCtx } = await application;
+    const loader = hostCtx.get('loader');
+    if (loader !== undefined) await loader.await();
     // 上游只提供 loopback 端口（dsh-web-app 的 localWebUrl 口径就是 http://127.0.0.1:<port>）；
     // 不要臆造 `webServer.protocol` 之类的字段（不存在 → `Invalid URL`）。
     const port = hostCtx.webServer.port;
@@ -483,10 +485,19 @@ async function start(ctx) {
       return;
     }
     const origin = `http://127.0.0.1:${String(port)}`;
-    const url = hostCtx.connection.authenticatedUrl(origin);
+    const entries = [];
+    hostCtx.emit(hostCtx.webServer, 'webserver/entry-url', origin, entries);
+    const entry = entries.find((candidate) => candidate.open) || entries[0];
+    if (entry === undefined) {
+      const diagnostic = 'webserver/entry-url 未产生入口 URL';
+      log(`host: ${diagnostic}`);
+      writeReady({ phase: 'failed', diagnostic, shims: shims.map((s) => s.marker), compat });
+      return;
+    }
+    const url = entry.url;
     const token = new URL(url).searchParams.get('token') || '';
     if (token === '') {
-      const diagnostic = 'authenticatedUrl 未携带一次性 token';
+      const diagnostic = '入口 URL 未携带一次性 token';
       log(`host: ${diagnostic}`);
       writeReady({ phase: 'failed', diagnostic, shims: shims.map((s) => s.marker), compat });
       return;

@@ -168,6 +168,7 @@ await test('三个 Tab：沙箱 / 文档 / 下载（没有桌面）；打开即�
       ok: true,
       listing: { path: '/data/sandbox', home: '/data/sandbox', crumbs: [{ name: 'sandbox', path: '/data/sandbox', hidden: false }], entries: [{ name: 'proj', path: '/data/sandbox/proj', hidden: false }], truncated: false },
     }),
+    'POST /_ohos/picker/files': () => ({ ok: true, root: 'workspace', dir: '/data/sandbox', files: [] }),
   }
   const tree = plugin.WorkspacePickerFlow(FLOW_PROPS)
   await flush()
@@ -178,9 +179,11 @@ await test('三个 Tab：沙箱 / 文档 / 下载（没有桌面）；打开即�
   assert.equal(allText.some((text) => text.includes('桌面')), false, '不得出现桌面 Tab')
   assert.deepEqual(calls.map((call) => `${call.method} ${call.url}`), [
     'GET /_ohos/picker/roots',
+    'POST /_ohos/picker/files',
     'POST /_ohos/picker/list',
   ])
-  assert.deepEqual(calls[1].body, {}, '沙箱 Tab 用默认根（不带 path）')
+  assert.deepEqual(calls[1].body, { root: 'workspace' }, '导出区按当前来源根拉文件清单')
+  assert.deepEqual(calls[2].body, {}, '沙箱 Tab 用默认根（不带 path）')
 })
 
 await test('点「文档」且未授权：不列目录、不申请权限（核心需求）', async () => {

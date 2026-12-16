@@ -16,7 +16,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 registerHooks({
@@ -50,10 +50,8 @@ async function test(name, fn) {
 
 function fakeContext() {
   const routes = new Map()
-  const connection = { rejection: undefined, requestRejection() { return this.rejection } }
   return {
     routes,
-    connection,
     webServer: {
       register(route) {
         routes.set(`${route.kind}:${route.path}`, route)
@@ -95,11 +93,11 @@ function makeResponse() {
   }
 }
 
-async function call(routeKey, request) {
+async function call(routeKey, request, peer = { principal: { kind: 'owner' } }) {
   const route = context.routes.get(routeKey)
   assert.ok(route, `route ${routeKey} is registered`)
   const response = makeResponse()
-  await route.handler(request, response)
+  await route.handler(request, response, peer)
   return response
 }
 
@@ -140,21 +138,16 @@ await test('routes are registered at the upstream paths', () => {
   ])
 })
 
-await test('connection fence: rejection is written back before any work', async () => {
-  context.connection.rejection = 401
-  try {
-    const response = await call('exact:/open-in-app/apps', makeRequest({}))
-    assert.equal(response.statusCode, 401)
-    assert.equal(response.body, '')
-  } finally {
-    context.connection.rejection = undefined
-  }
+await test('authentication fence: non-owner peers are rejected with 403', async () => {
+  const response = await call('exact:/open-in-app/apps', makeRequest({}), { principal: { kind: 'guest' } })
+  assert.equal(response.statusCode, 403)
+  assert.equal(JSON.parse(response.body).code, 'forbidden')
 })
 
 await test('GET /open-in-app/apps: catalog and method guard', async () => {
   const response = await call('exact:/open-in-app/apps', makeRequest({ method: 'GET' }))
   assert.equal(response.statusCode, 200)
-  assert.deepEqual(JSON.parse(response.body), { apps: ['system'] })
+  assert.deepEqual(JSON.parse(response.body), { apps: ['system', 'filemanager'] })
   const wrongMethod = await call('exact:/open-in-app/apps', makeRequest({ method: 'POST' }))
   assert.equal(wrongMethod.statusCode, 405)
   assert.equal(wrongMethod.headers.allow, 'GET')
@@ -224,6 +217,32 @@ await test('POST /open-in-app/open: https target reaches the bridge unchanged', 
   assert.equal(bridge.calls[0].args.uri, 'https://example.com/x')
 })
 
+await test('POST /open-in-app/open: filemanager reveals an existing directory through shell.openFileManager', async () => {
+  bridge.calls.length = 0
+  bridge.state.fail = undefined
+  const response = await call('exact:/open-in-app/open', makeRequest({
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ app: 'filemanager', path: workspace }),
+  }))
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(JSON.parse(response.body), { ok: true })
+  assert.equal(bridge.calls.length, 1)
+  assert.equal(bridge.calls[0].name, 'shell.openFileManager')
+  assert.equal(bridge.calls[0].args.path, resolve(workspace))
+})
+
+await test('POST /open-in-app/open: filemanager requires an existing absolute directory', async () => {
+  const post = path => call('exact:/open-in-app/open', makeRequest({
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ app: 'filemanager', path }),
+  }))
+  assert.equal((await post('relative/dir')).statusCode, 400)
+  assert.equal((await post(join(workspace, 'missing'))).statusCode, 404)
+  assert.equal((await post(insideFile)).statusCode, 404)
+})
+
 await test('POST /open-in-app/open: bridge failure -> 502 with the ArkTS error/hint', async () => {
   bridge.state.fail = new bridge.HostBridgeError('host-rejected', 'host-bridge: shell.openExternal failed [not-implemented]: only https links are allowed', {
     hostError: 'not-implemented',
@@ -249,9 +268,7 @@ await test('config validation: bounded millisecond values', () => {
   const fresh = fakeContext()
   assert.throws(() => plugin.apply(fresh, { launchWatchMs: 0 }), /launchWatchMs/)
   assert.throws(() => plugin.apply(fresh, { probeTimeoutMs: 1_000_000 }), /probeTimeoutMs/)
-  const brokenConnection = fakeContext()
-  brokenConnection.connection = undefined
-  assert.throws(() => plugin.apply(brokenConnection, {}), /requestRejection/)
+  assert.deepEqual(plugin.inject, ['webServer'])
 })
 
 rmSync(workspace, { recursive: true, force: true })

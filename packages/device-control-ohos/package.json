@@ -1,0 +1,30 @@
+{
+  "name": "@dsh-ohos/device-control",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "本机设备操控（Ark 版）：无线调试 HDC 连接、按会话授权与结构化设备工具。",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ],
+      "platform": "web"
+    }
+  }
+}

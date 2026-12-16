@@ -11,12 +11,12 @@
  * 登录桥接（`window.open` 垫片）不在这里做：它是 `@dsh-ohos/branding` 的源码行为，
  * 由 `syncOhosPackages()` 同步进 payload；本模块只做**断言**，避免两份会漂移的实现。
  */
-import { existsSync, readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, readdirSync, lstatSync } from 'node:fs'
 import { join } from 'node:path'
 
 const ENV = {
-  DSH_CLIENT_VERSION: '0.2.2-rc.3',
-  DSH_CLIENT_COMMIT_HASH: '38a6a5c9',
+  DSH_CLIENT_VERSION: '0.3.0-rc.2',
+  DSH_CLIENT_COMMIT_HASH: '3c8592f541',
   DSH_CLIENT_GIT_DIRTY: 'false',
   DSH_CLIENT_BUILD_PROFILE: 'production',
   DSH_CLIENT_TITLE: 'DSH Desktop',
@@ -25,7 +25,9 @@ const ENV = {
 function* walk(dir) {
   for (const name of readdirSync(dir)) {
     const path = join(dir, name)
-    if (statSync(path).isDirectory()) yield* walk(path)
+    const stat = lstatSync(path)
+    if (stat.isSymbolicLink()) continue
+    if (stat.isDirectory()) yield* walk(path)
     else if (name.endsWith('.js')) yield path
   }
 }

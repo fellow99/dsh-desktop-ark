@@ -10,7 +10,7 @@
 
 **DSH Desktop · HarmonyOS Edition** — 在鸿蒙 2in1 / 平板（API 24）上用**系统 ArkWeb** 渲染官方未改动的 dsh Web UI，dsh Host 跑在**进程内真实 Node.js 运行时**（libnode v26.13.0）。**无 Electron、无捆绑 Chromium、无 ArkUI 重写。**
 
-- **版本**：0.2.2（`versionCode` 202）｜ 上游基线 `dsh-v0.2.2-rc.3` ｜ Node **v26.13.0** ｜ 无 JIT（`compat` 默认，侧载无需受限权限）
+- **版本**：0.3.0（`versionCode` 300）｜ 上游基线 `dsh-v0.3.0-rc.2` ｜ Node **v26.13.0**（上游 `engines` 要求 ≥26.13.1，运行时升级待验证）｜ 无 JIT（`compat` 默认，侧载无需受限权限）
 - **运行时来源**：ohpm 中央仓 `@fellow99/node-bridge`（ArkTS 组件库，NAPI bootstrap + dlopen + node::Start）+ `@fellow99/node-runtime@26.13.0`（`libnode.so`，SHA-256 锁定 by `runtime.lock.json`）
 - **适配原则**：上游**零补丁** —— `ohos` profile + 一个 bundle 层 + seam 插件 + 六个经审计垫片
 

@@ -169,3 +169,8 @@
       name: '@deepseek-ai/dsh-experimental-api-speech-to-text'
     - id: ui-voice-input
       name: '@deepseek-ai/dsh-experimental-client-ui-voice-input'
+
+    # 本机设备操控：HDC 无线调试端口授权、按会话「授权操作」和 6 个 device_* 工具。
+    # 浏览器半边占用 `sidebar.panellist`（「设备与连接」）与 `main`（key=device-control）。
+    - id: device-control-ohos
+      name: '@dsh-ohos/device-control'

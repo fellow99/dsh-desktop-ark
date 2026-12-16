@@ -39,7 +39,7 @@ import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { Service } from '@deepseek-ai/cordis'
 import { invoke as invokeHost, USER_CHOICE_TIMEOUT_MS } from '@dsh-ohos/host-bridge'
 import { registerPickerRoutes } from './routes.js'
-import { defaultGrantedRootsFile, grantedRootList, loadGrantedRoots } from './granted-roots.js'
+import { defaultGrantedRootsFile, forgetLegacyMirrorRoots, grantedRootList, loadGrantedRoots, setGrantedRootReadOnly } from './granted-roots.js'
 
 export { registerPickerRoutes }
 export {
@@ -271,11 +271,60 @@ export class OhosDirectoryPicker extends Service {
         : defaultGrantedRootsFile()
       if (storeFile !== '') {
         const restored = loadGrantedRoots({ file: storeFile })
+        // 注销已废弃的「镜像」根：镜像机制已经拆掉，界面上没有按钮能删它，
+        // 留着会在工作区菜单里挂一个指向死副本的项。只注销登记，不删文件。
+        // 必须在 loadGrantedRoots() 之后 —— 它才是把登记表读进内存的那一步。
+        const legacy = forgetLegacyMirrorRoots()
+        if (legacy.length > 0) {
+          console.log(`[workspace-picker] forgot legacy mirror roots=${legacy.length}: ${legacy.join(',')}`)
+        }
         if (restored.length > 0) {
           console.log(`[workspace-picker] granted roots restored=${restored.length} file=${storeFile}`)
+          // 恢复的只是「位置」，权限得单独点亮：`persistPermission` 登记过的授予在重启后
+          // 处于「已登记未启用」状态，按路径读写会报 13900001，必须 `activatePermission`。
+          this.activateRestoredRoots(restored)
         }
       }
     }
+  }
+
+  /**
+   * 把恢复出来的额外根重新激活持久授权（`fs.activateFolder`）。
+   *
+   * 失败只记日志，不抛 —— 激活不上的根，`probeAccess` 会把它报成「需重新选择」。
+   * @param {Array<{ path: string }>} restored
+   */
+  activateRestoredRoots(restored) {
+    const paths = restored
+      .map((root) => root.path)
+      .filter((path) => typeof path === 'string' && path !== '')
+    if (paths.length === 0) return
+    invokeHost('fs.activateFolder', { paths }, { timeoutMs: 30_000 })
+      .then((reply) => {
+        const items = reply?.activated ?? []
+        const ok = items.filter((item) => item?.ok === true).length
+        const writable = items.filter((item) => item?.writable === true).length
+        console.log(`[workspace-picker] granted roots activated=${ok}/${items.length} writable=${writable}/${items.length}`)
+        for (const item of items) {
+          if (item?.ok !== true) {
+            console.warn(`[workspace-picker] granted root activation failed path=${item?.path}: ${item?.error ?? 'unknown'}`)
+          } else if (item?.writable === false) {
+            console.warn(`[workspace-picker] granted root activated but NOT writable after restart path=${item?.path}: ${item?.error ?? 'write probe failed'}`)
+          }
+          // 按写探针的真实结果回写 readOnly：重启后仍可写的根标成可写，其余降回只读。
+          // 不这么做，登记表里存的老 readOnly 会和实际权限对不上（要么明明能写却只读，
+          // 要么只读却允许模型写入然后报错）。
+          if (typeof item?.path === 'string' && item.path !== '') {
+            const readOnly = item?.writable !== true
+            if (setGrantedRootReadOnly(item.path, readOnly)) {
+              console.log(`[workspace-picker] granted root readOnly=${readOnly} path=${item.path}`)
+            }
+          }
+        }
+      })
+      .catch((error) => {
+        console.warn(`[workspace-picker] activatePermission 调用失败：${error?.message ?? error}`)
+      })
   }
 
   /**
@@ -769,7 +818,7 @@ function messageOf(error) {
  *
  * 刻意**不声明模块级 `inject`**：`ctx.directoryPicker` 必须在插件加载时立刻注册，
  * 否则上游 `directoryPickerController`（`static inject = ['directoryPicker']`）的 fiber
- * 会停在 PENDING，客户端 RPC 永久挂起。路由需要 `webServer`/`connection`，
+ * 会停在 PENDING，客户端 RPC 永久挂起。路由需要 `webServer`，
  * 因此放在 `ctx.inject([...])` 的子 fiber 里注册。
  */
 export const name = 'workspace-picker'
@@ -781,7 +830,7 @@ export const name = 'workspace-picker'
  */
 export function apply(ctx, config) {
   const picker = new OhosDirectoryPicker(ctx, config ?? {})
-  ctx.inject(['webServer', 'connection'], (scoped) => registerPickerRoutes(scoped, picker))
+  ctx.inject(['webServer'], (scoped) => registerPickerRoutes(scoped, picker))
 }
 
 export default apply

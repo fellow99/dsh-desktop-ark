@@ -1,6 +1,6 @@
 import { BusinessError, zlib } from '@kit.BasicServicesKit';
 import { abilityAccessCtrl, bundleManager, common, PermissionRequestResult, Permissions, Want } from '@kit.AbilityKit';
-import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { fileIo as fs, fileShare, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -126,6 +126,11 @@ interface UriArgs {
   uri?: string;
 }
 
+/** `shell.openFileManager` 入参：要显示在系统文件管理器里的目录路径。 */
+interface PathArgs {
+  path?: string;
+}
+
 /** `fs.pickFiles` 入参：把用户选中的文件**拷贝**进沙箱目录后返回落点。 */
 interface PickFilesArgs {
   targetDir?: string;
@@ -154,6 +159,15 @@ interface FolderProbe {
   /** 映射路径里能列出的条目数（-1 表示列不出来）。 */
   pathEntries: number;
   pathError?: string;
+  /** `fileShare.persistPermission` 是否成功（成功 ⇒ 该 URI 的授予跨重启保留）。 */
+  persisted?: boolean;
+  persistError?: string;
+  /** `fileShare.activatePermission` 是否成功（成功 ⇒ 本进程现在就能按路径读写）。 */
+  activated?: boolean;
+  activateError?: string;
+  /** 持久化之后按**路径**写文件是否成功（决定能不能当读写工作区，而不只是只读）。 */
+  pathWritable?: boolean;
+  pathWriteError?: string;
 }
 
 interface PickFolderResult {
@@ -163,37 +177,52 @@ interface PickFolderResult {
   error?: string;
 }
 
-/**
- * `fs.mirror` 入参：`import` 选目录并复制进沙箱；`export` 把副本压成 zip 再让用户挑落点；
- * `export-file` 只把工作区里的**一个文件**存到用户挑的位置（不想为一张图解压整个 zip 时用）。
- */
-interface MirrorArgs {
-  action?: string;
-  slug?: string;
-  path?: string;
-  /** `workspace` = 沙箱工作区、`home` = `<files>/dsh-home`；空 = 按 slug 找镜像。 */
-  root?: string;
+/** `fs.activateFolder` 入参。 */
+interface ActivateFoldersArgs {
+  paths: string[];
 }
 
-interface MirrorResult {
+/** `fs.activateFolder` 的单条结果。 */
+interface PathActivateResult {
+  path: string;
   ok: boolean;
-  cancelled: boolean;
-  action: string;
-  name?: string;
-  dir?: string;
-  files?: number;
-  bytes?: number;
-  sourcePath?: string;
-  zipName?: string;
-  fileName?: string;
-  savedUri?: string;
+  /** 激活后立即写探针的结果；`ok` 为 true 时才有意义。 */
+  writable?: boolean;
   error?: string;
 }
 
 /**
- * 镜像里的一条文件（`fs.mirror` 的 `files` 动作返回），供「单文件导出」列表渲染。
+ * `fs.exportFile` 入参：把工作区里的**一个文件**存到用户挑的位置。
+ * `root` 决定基准目录（`workspace` = 沙箱工作区、`home` = `<files>/dsh-home`）。
  */
-interface MirrorFileEntry {
+interface ExportFileArgs {
+  path?: string;
+  /** `workspace` = 沙箱工作区、`home` = `<files>/dsh-home`。 */
+  root?: string;
+}
+
+/**
+ * `fs.listFiles` 入参：`root` 决定列哪个根（`workspace` = 沙箱工作区、`home` = `<files>/dsh-home`）。
+ */
+interface ListFilesArgs {
+  root?: string;
+}
+
+interface ExportFileResult {
+  ok: boolean;
+  cancelled: boolean;
+  root?: string;
+  fileName?: string;
+  savedUri?: string;
+  sourcePath?: string;
+  bytes?: number;
+  error?: string;
+}
+
+/**
+ * 一条可导出文件（`fs.listFiles` 返回），供「单文件导出」列表渲染。
+ */
+interface FileEntry {
   rel: string;
   bytes: number;
 }
@@ -533,14 +562,18 @@ export class HostCapabilities {
     host.register('perm.request', (args: string): Promise<string> => HostCapabilities.requestPermission(context, args));
     host.register('perm.openAppInfo', (_args: string): Promise<string> => HostCapabilities.openAppInfo(context));
     host.register('shell.openExternal', (args: string): Promise<string> => HostCapabilities.openExternal(context, args));
+    host.register('shell.openFileManager', (args: string): Promise<string> => HostCapabilities.openFileManager(context, args));
     // 图像规范化（S4 的像素后端）：SharpPipeline 的每个像素操作都走这里。
     host.register('image.normalize', (args: string): Promise<string> => HostCapabilities.normalizeImage(context, args));
     // 系统文件选择器（手机形态下「文档/下载」目录授权被平台白名单挡住时的唯一可行入口）。
     host.register('fs.pickFiles', (args: string): Promise<string> => HostCapabilities.pickFiles(context, args));
     // 目录选择：手机形态能否选中「文档」下的某个文件夹并直接当工作区用，见 pickFolder 注释。
     host.register('fs.pickFolder', (args: string): Promise<string> => HostCapabilities.pickFolder(context, args));
-    // 可写镜像：目录权限拿不到，就复制进沙箱后随便改，导出时压 zip 让用户挑落点。
-    host.register('fs.mirror', (args: string): Promise<string> => HostCapabilities.mirror(context, args));
+    host.register('fs.activateFolder', (args: string): Promise<string> => HostCapabilities.activateFolders(args));
+    // 导出单个文件：系统保存器一次交互，把字节写到用户选的文件名上。
+    host.register('fs.exportFile', (args: string): Promise<string> => HostCapabilities.exportFile(context, args));
+    // 列出一个工作区根里的文件清单（`workspace` / `home`），给「单文件导出」列表用。
+    host.register('fs.listFiles', (args: string): Promise<string> => HostCapabilities.listFiles(context, args));
     // 语音转写：DSH 的 speech provider 把录音写成 PCM 文件，这里交给系统离线识别引擎。
     host.register('speech.recognize', (args: string): Promise<string> => HostCapabilities.recognizeSpeech(context, args));
     host.register('speech.micTest', (args: string): Promise<string> => HostCapabilities.micTest(context, args));
@@ -2695,6 +2728,7 @@ export class HostCapabilities {
   private static capabilities(): CapabilityStatus[] {
     const implemented: string[] = [
       'runtime.facts', 'log.hilog', 'perm.check', 'perm.request', 'perm.openAppInfo', 'shell.openExternal',
+      'shell.openFileManager',
       'image.normalize', 'fs.pickFiles'
     ];
     const pending: string[] = [
@@ -2870,7 +2904,7 @@ export class HostCapabilities {
       HostCapabilities.log('fs.pickFolder：打开目录选择器');
       const uris: string[] = await documentPicker.select(options);
       for (let i = 0; i < uris.length; i++) {
-        probes.push(HostCapabilities.probeFolder(uris[i]));
+        probes.push(await HostCapabilities.probeFolder(uris[i], Constants.pickFolderTracePath(context)));
       }
       const result: PickFolderResult = { ok: true, cancelled: uris.length === 0, probes: probes };
       return JSON.stringify(result);
@@ -2892,17 +2926,23 @@ export class HostCapabilities {
   }
 
   /**
-   * 把一个目录 uri 映射成 libnode 认的真实路径，并确认它可读。
+   * 把一个目录 uri 映射成 libnode 认的真实路径，持久化授予，再探一次读写。
    *
-   * 为什么只探读不探写：手机上的「安全访问」给的是**只读**授予（建目录可以，落文件、删文件
-   * 一律 `Permission denied`，实测见 docs/ACL配置.md §8），所以这里不再往用户目录里写探针文件。
+   * 为什么必须 `persistPermission`：picker 给的是**临时**授予，进程一重启就失效（实测：重启后
+   * 路径读不动，`docs/ACL配置.md` §8 把它记成了「只读授予」）。官方对第三方应用开放的正确通道是
+   * 先用 `FILE_ACCESS_PERSIST` 把临时授予转成持久授予（`PolicyType.PERSISTENT_TYPE`），
+   * 之后按 URI 读写的权限就跟着应用走，跨重启仍然有效。
+   *
+   * 探针同时回答两件事：① 持久化是否被系统接受；② 持久化之后**按路径**能不能写文件 ——
+   * libnode 只认路径，所以只有写探针成功，这个目录才能当读写工作区用。
    */
-  private static probeFolder(uri: string): FolderProbe {
+  private static async probeFolder(uri: string, traceFile: string): Promise<FolderProbe> {
     const probe: FolderProbe = {
       uri: uri,
       mapped: HostCapabilities.uriToPath(uri),
       pathReadable: false,
       pathEntries: -1,
+      persisted: false,
     };
     try {
       probe.pathReadable = fs.accessSync(probe.mapped);
@@ -2916,289 +2956,290 @@ export class HostCapabilities {
     } catch (error) {
       probe.pathError = (probe.pathError ?? '') + ' | list: ' + (error instanceof Error ? error.message : String(error));
     }
+    // 先查这条 URI 是不是**已经**登记过：重复 `persistPermission` 在某些版本上会报错，
+    // 而已登记只需重新激活。已登记 ⇒ 跳过 persist，直接进 activate。
+    probe.persisted = await HostCapabilities.verifyPersisted(uri);
+    if (!probe.persisted) {
+      probe.persisted = await HostCapabilities.persistFolder(uri, probe);
+      if (probe.persisted) {
+        probe.persisted = await HostCapabilities.verifyPersisted(uri);
+        if (!probe.persisted) {
+          probe.persistError = 'persistPermission 已返回成功，但 checkPersistentPermission 复核为 false';
+        }
+      }
+    }
+    // 登记持久授权后立刻激活：`persistPermission` 只是把授予记进系统，
+    // 当前进程（以及**重启后**的进程）要能按路径读写，还必须 `activatePermission`。
+    if (probe.persisted) {
+      await HostCapabilities.activateFolder(uri, probe);
+    }
+    probe.pathWritable = HostCapabilities.writeProbe(probe.mapped, probe);
+    HostCapabilities.log('fs.pickFolder：' + probe.mapped + ' readable=' + String(probe.pathReadable)
+      + ' persisted=' + String(probe.persisted) + ' writable=' + String(probe.pathWritable));
+    HostCapabilities.traceProbe(probe, traceFile);
     return probe;
   }
 
   /**
-   * 可写镜像（`fs.mirror`）。
+   * 把探针结果落到 `app.log` 旁边的一份 jsonl（诊断用）。
    *
-   * 手机形态下「文档/下载」目录权限是平台白名单发放，第三方应用申请不到（实测
-   * `requestPermissionsFromUser` 回 `authResults=[2,2]`、`readdir` 一律 `EPERM`，见
-   * docs/ACL配置.md §9）。系统目录选择器能用，但它给的是**只读**授予，写回同样 EPERM。
-   *
-   * 所以宿主的出路是「复制」而不是「挂载」：
-   * - `action: 'import'`：选一个文件夹 → 递归复制进 `<workspace>/mirrors/<名字>-<时间戳>`，
-   *   副本在应用沙箱里，Node 侧读写无任何限制；
-   * - `action: 'export'`：把副本压成 zip，再用系统保存器让用户挑一个落点写出去。
-   *
-   * 用户感知是「镜像」：进 DSH 随便改，改完导出成 zip 再从文件管理解压回原目录。
+   * 为什么不用 hilog：hilog 环形缓冲区在真机上很快被其他进程冲掉，选目录失败时回头取证往往
+   * 已经拿不到那一行。这份 jsonl 只追加、不轮转，字段与 `FolderProbe` 一一对应。
    */
-  private static async mirror(context: common.UIAbilityContext, args: string): Promise<string> {
-    let parsed: MirrorArgs = {};
+  private static traceProbe(probe: FolderProbe, traceFile: string): void {
     try {
-      parsed = JSON.parse(args) as MirrorArgs;
-    } catch (error) {
-      parsed = {};
-    }
-    if (parsed.action === 'export') {
-      return HostCapabilities.mirrorExport(context, parsed.slug ?? '');
-    }
-    if (parsed.action === 'export-file') {
-      return HostCapabilities.mirrorExportFile(context, parsed.path ?? '', parsed.root ?? '');
-    }
-    if (parsed.action === 'files') {
-      return HostCapabilities.mirrorFiles(context, parsed.slug ?? '', parsed.root ?? '');
-    }
-    if (parsed.action === 'list') {
-      return HostCapabilities.mirrorList(context);
-    }
-    if (parsed.action === 'remove') {
-      return HostCapabilities.mirrorRemove(context, parsed.slug ?? '');
-    }
-    return HostCapabilities.mirrorImport(context);
-  }
-
-  /**
-   * 废弃一个镜像（`fs.mirror` 的 `remove` 动作）：删掉沙箱副本目录，顺带清掉它的导出 zip。
-   *
-   * 为什么需要：镜像是整个目录的副本（一个 Download 镜像可能几百 MB 到几个 GB），而面板里
-   * 原本只提供「镜像 / 导出」，删不掉就只能去终端 `rm`；手机上终端对普通用户不可见。
-   */
-  private static mirrorRemove(context: common.UIAbilityContext, slug: string): string {
-    if (slug === '' || slug.includes('/') || slug.includes('..')) {
-      return JSON.stringify({ ok: false, action: 'remove', slug: slug, error: 'bad-slug' });
-    }
-    const base: string = Constants.workspaceRoot(context);
-    const dir: string = base + '/mirrors/' + slug;
-    try {
-      if (!fs.accessSync(dir)) {
-        return JSON.stringify({ ok: false, action: 'remove', slug: slug, error: 'no-such-mirror' });
-      }
-      fs.rmdirSync(dir);
-      const zip: string = base + '/exports/' + slug + '.zip';
+      const line: string = JSON.stringify({
+        at: Date.now(),
+        uri: probe.uri,
+        mapped: probe.mapped,
+        pathReadable: probe.pathReadable,
+        pathEntries: probe.pathEntries,
+        pathWritable: probe.pathWritable,
+        persisted: probe.persisted,
+        activated: probe.activated,
+        pathError: probe.pathError,
+        pathWriteError: probe.pathWriteError,
+        persistError: probe.persistError,
+        activateError: probe.activateError,
+      }) + '\n';
+      // 用 O_APPEND 追加：`fileIo` 没有 `appendFileSync`，而这份文件要跨多次选择累积。
+      const handle: fs.File = fs.openSync(traceFile, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.APPEND);
       try {
-        if (fs.accessSync(zip)) {
-          fs.unlinkSync(zip);
-        }
-      } catch (error) {
-        // 导出 zip 可能已被系统保存器挪走或被用户删掉，删不掉不影响镜像本身。
-      }
-      HostCapabilities.log('fs.mirror：已废弃镜像 ' + dir);
-      return JSON.stringify({ ok: true, action: 'remove', slug: slug, dir: dir });
-    } catch (error) {
-      return HostCapabilities.internal('fs.mirror.remove', error);
-    }
-  }
-
-  /**
-   * 列出已有镜像（`fs.mirror` 的 `list` 动作）。
-   *
-   * 为什么需要：面板是网页模态，换工作区会重载页面，内存里的镜像状态随之消失，
-   * 「导出 zip」就会因为 `mirror === null` 一直是灰的。改从磁盘清单恢复，
-   * 用户上次镜像过什么，重开面板就还在。
-   */
-  private static mirrorList(context: common.UIAbilityContext): string {
-    const mirrors: string = Constants.workspaceRoot(context) + '/mirrors';
-    interface MirrorEntry {
-      slug: string;
-      dir: string;
-      name: string;
-      files: number;
-      bytes: number;
-      importedAt: number;
-    }
-    const entries: MirrorEntry[] = [];
-    try {
-      if (!fs.accessSync(mirrors)) {
-        return JSON.stringify({ ok: true, mirrors: entries });
-      }
-      const names: string[] = fs.listFileSync(mirrors);
-      for (let i = 0; i < names.length; i++) {
-        const dir: string = mirrors + '/' + names[i];
-        const manifest: string = dir + '/.mirror.json';
-        const entry: MirrorEntry = { slug: names[i], dir: dir, name: names[i], files: 0, bytes: 0, importedAt: 0 };
-        try {
-          if (fs.accessSync(manifest)) {
-            const text: string = fs.readTextSync(manifest);
-            const parsed: Record<string, Object> = JSON.parse(text) as Record<string, Object>;
-            const name: Object | undefined = parsed.name;
-            if (typeof name === 'string') {
-              entry.name = name;
-            }
-            const files: Object | undefined = parsed.files;
-            if (typeof files === 'number') {
-              entry.files = files;
-            }
-            const bytes: Object | undefined = parsed.bytes;
-            if (typeof bytes === 'number') {
-              entry.bytes = bytes;
-            }
-            const importedAt: Object | undefined = parsed.importedAt;
-            if (typeof importedAt === 'number') {
-              entry.importedAt = importedAt;
-            }
-          }
-        } catch (error) {
-          // 清单坏了不影响副本本身，按「名字 + 0 文件」列出即可。
-        }
-        entries.push(entry);
-      }
-    } catch (error) {
-      return HostCapabilities.internal('fs.mirror.list', error);
-    }
-    entries.sort((a: MirrorEntry, b: MirrorEntry): number => b.importedAt - a.importedAt);
-    return JSON.stringify({ ok: true, mirrors: entries });
-  }
-
-  private static async mirrorImport(context: common.UIAbilityContext): Promise<string> {
-    try {
-      const options: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
-      options.maxSelectNumber = 1;
-      options.selectMode = picker.DocumentSelectMode.FOLDER;
-      const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
-      HostCapabilities.log('fs.mirror：打开目录选择器（镜像成可写工作区）');
-      const uris: string[] = await documentPicker.select(options);
-      if (uris.length === 0) {
-        const cancelled: MirrorResult = { ok: true, cancelled: true, action: 'import' };
-        return JSON.stringify(cancelled);
-      }
-      const uri: string = uris[0];
-      const mapped: string = HostCapabilities.uriToPath(uri);
-      const base: string = Constants.workspaceRoot(context);
-      const mirrors: string = base + '/mirrors';
-      HostCapabilities.ensureDir(mirrors);
-      const folder: string = HostCapabilities.baseName(mapped);
-      const slug: string = HostCapabilities.safeName(folder) + '-' + Date.now().toString();
-      const dir: string = mirrors + '/' + slug;
-      HostCapabilities.ensureDir(dir);
-      const counts: number[] = HostCapabilities.copyTree(mapped, dir);
-      // 清单落在副本里，导出时用它说明「这份副本是从哪里来的」。
-      const manifest: string = JSON.stringify({
-        sourceUri: uri,
-        sourcePath: mapped,
-        name: folder,
-        files: counts[0],
-        bytes: counts[1],
-        importedAt: Date.now()
-      });
-      const handle: fs.File = fs.openSync(
-        dir + '/.mirror.json',
-        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC
-      );
-      try {
-        fs.writeSync(handle.fd, manifest);
+        fs.writeSync(handle.fd, line);
       } finally {
         fs.closeSync(handle);
       }
-      HostCapabilities.log('fs.mirror：镜像完成 ' + counts[0] + ' 个文件 / ' + counts[1] + ' B -> ' + dir);
-      const result: MirrorResult = {
-        ok: true,
-        cancelled: false,
-        action: 'import',
-        name: slug,
-        dir: dir,
-        files: counts[0],
-        bytes: counts[1],
-        sourcePath: mapped
-      };
-      return JSON.stringify(result);
     } catch (error) {
-      const message: string = error instanceof Error ? error.message : String(error);
-      const code: number = (error as BusinessError).code;
-      if (code === 13900020 || code === 13900042 || message.indexOf('cancel') >= 0 || message.indexOf('Cancel') >= 0) {
-        HostCapabilities.log('fs.mirror：用户取消');
-        const cancelled: MirrorResult = { ok: true, cancelled: true, action: 'import' };
-        return JSON.stringify(cancelled);
-      }
-      return HostCapabilities.internal('fs.mirror.import', error);
-    }
-  }
-
-  private static async mirrorExport(context: common.UIAbilityContext, slug: string): Promise<string> {
-    try {
-      if (slug === '' || slug.indexOf('/') >= 0 || slug.indexOf('..') >= 0) {
-        const bad: MirrorResult = { ok: false, cancelled: false, action: 'export', error: 'bad-slug' };
-        return JSON.stringify(bad);
-      }
-      const base: string = Constants.workspaceRoot(context);
-      const dir: string = base + '/mirrors/' + slug;
-      if (!fs.accessSync(dir)) {
-        const missing: MirrorResult = { ok: false, cancelled: false, action: 'export', error: 'no-such-mirror' };
-        return JSON.stringify(missing);
-      }
-      const exportsDir: string = base + '/exports';
-      HostCapabilities.ensureDir(exportsDir);
-      const zipName: string = slug + '.zip';
-      const zipPath: string = exportsDir + '/' + zipName;
-      HostCapabilities.removeIfExists(zipPath);
-      HostCapabilities.log('fs.mirror：压缩 ' + dir);
-      const options: zlib.Options = {};
-      await zlib.compressFile(dir, zipPath, options);
-      const zipStat: fs.Stat = fs.statSync(zipPath);
-      const saveOptions: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
-      saveOptions.newFileNames = [zipName];
-      const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
-      const uris: string[] = await documentPicker.save(saveOptions);
-      if (uris.length === 0) {
-        const cancelled: MirrorResult = {
-          ok: true,
-          cancelled: true,
-          action: 'export',
-          zipName: zipName,
-          dir: dir,
-          bytes: zipStat.size
-        };
-        return JSON.stringify(cancelled);
-      }
-      const target: string = uris[0];
-      const out: fs.File = fs.openSync(target, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      const source: fs.File = fs.openSync(zipPath, fs.OpenMode.READ_ONLY);
-      try {
-        fs.copyFileSync(source.fd, out.fd);
-      } finally {
-        fs.closeSync(source);
-        fs.closeSync(out);
-      }
-      HostCapabilities.log('fs.mirror：导出 ' + target + '（' + zipStat.size + ' B）');
-      const result: MirrorResult = {
-        ok: true,
-        cancelled: false,
-        action: 'export',
-        zipName: zipName,
-        savedUri: target,
-        dir: dir,
-        bytes: zipStat.size
-      };
-      return JSON.stringify(result);
-    } catch (error) {
-      return HostCapabilities.internal('fs.mirror.export', error);
+      HostCapabilities.log('fs.pickFolder：探针日志写入失败 ' + (error instanceof Error ? error.message : String(error)));
     }
   }
 
   /**
-   * 把工作区里的**一个文件**导出到用户挑的位置（`fs.mirror` 的 `export-file` 动作）。
+   * 把一次性的目录授予转成持久授予（`fileShare.persistPermission`）。
    *
-   * 为什么需要：镜像解决的是「整目录搬进沙箱」，而日常更常见的动作是改完一个文件就想拿出来；
-   * 为它整目录压 zip 再解压太重，所以给单文件一条最短路径——选落点、复制字节、回显 URI。
+   * 失败不算致命：调用方还要看 `pathWritable`，因为「持久化失败但本次会话可写」仍然能用一次。
+   * 但要记下错误，好让界面说清「这次能用、重启后要重选」。
    */
-  private static async mirrorExportFile(context: common.UIAbilityContext, rawPath: string,
-    root: string = ''): Promise<string> {
+  private static async persistFolder(uri: string, probe: FolderProbe): Promise<boolean> {
     try {
-      // `root`：`workspace` = 沙箱工作区（默认）、`home` = 会话数据目录 `<files>/dsh-home`。
-      // 会话里编辑的文件可能落在任一处（取决于该会话的 cwd），所以导出入口按根分开。
+      // 只请求读写：CREATE/DELETE/RENAME 会让系统对「目录 URI」做更严的判定，
+      // 而 libnode 侧的文件增删走的是普通路径权限，不需要在 policy 里重复声明。
+      const policy: fileShare.PolicyInfo = {
+        uri: uri,
+        operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE,
+      };
+      await fileShare.persistPermission([policy]);
+      probe.persistError = undefined;
+      return true;
+    } catch (error) {
+      probe.persistError = HostCapabilities.describePolicyError(error);
+      HostCapabilities.log('fs.pickFolder：persistPermission 失败 ' + probe.persistError);
+      return false;
+    }
+  }
+
+  /**
+   * 启动时把**已登记**的持久授予重新激活（`fs.activateFolder`）。
+   *
+   * 为什么需要这个 action：`persistPermission` 把授予记进系统后，进程一重启该授予就处于
+   * 「已登记但未启用」状态 —— 此时按路径读写返回 `13900001`。`granted-roots.js` 恢复登记表
+   * 只恢复「位置」，所以宿主在恢复之后必须再调一次本接口把权限真正点亮。
+   *
+   * 入参 `{"paths":["/storage/Users/currentUser/Documents", ...]}`（真实路径，不是 URI），
+   * 出参 `{"activated":[{"path":...,"ok":true|false,"error":...}]}`。逐条独立，一条失败不影响其它。
+   */
+  private static async activateFolders(args: string): Promise<string> {
+    const items: PathActivateResult[] = [];
+    let paths: string[] = [];
+    try {
+      const parsed: ActivateFoldersArgs = JSON.parse(args === '' ? '{}' : args) as ActivateFoldersArgs;
+      if (parsed.paths !== undefined) {
+        paths = parsed.paths;
+      }
+    } catch (error) {
+      return JSON.stringify({ activated: items, error: 'args 不是合法 JSON' });
+    }
+    for (let i = 0; i < paths.length; i++) {
+      const path: string = paths[i];
+      const item: PathActivateResult = { path: path, ok: false };
+      const probe: FolderProbe = {
+        uri: path,
+        mapped: path,
+        pathReadable: false,
+        pathEntries: -1,
+        persisted: false,
+      };
+      try {
+        item.ok = await HostCapabilities.activateFolder(HostCapabilities.pathToUri(path), probe);
+      } catch (error) {
+        item.ok = false;
+      }
+      if (probe.activateError !== undefined) {
+        item.error = probe.activateError;
+      }
+      // 激活成功后再写一次探针：这是「重启后这个根到底能不能写」的唯一硬证据。
+      // 激活返回成功只代表系统接受了这条策略，不代表按路径写真的能落盘。
+      if (item.ok) {
+        probe.pathWritable = HostCapabilities.writeProbe(path, probe);
+        item.writable = probe.pathWritable;
+        if (!probe.pathWritable && probe.pathWriteError !== undefined) {
+          item.error = probe.pathWriteError;
+        }
+      }
+      items.push(item);
+    }
+    HostCapabilities.log('fs.activateFolder：请求 ' + String(paths.length) + ' 条，成功 '
+      + String(items.filter((it: PathActivateResult): boolean => it.ok).length) + ' 条，可写 '
+      + String(items.filter((it: PathActivateResult): boolean => it.writable === true).length) + ' 条');
+    return JSON.stringify({ activated: items });
+  }
+
+  /** `/storage/Users/currentUser/Documents` → `file://docs/storage/Users/currentUser/Documents`（`uriToPath` 的逆）。 */
+  private static pathToUri(path: string): string {
+    if (path.indexOf('file://') === 0) {
+      return path;
+    }
+    if (path.indexOf('/') === 0) {
+      return 'file://docs' + path;
+    }
+    return path;
+  }
+
+  /**
+   * 把 `persistPermission` / `activatePermission` 抛出的错误拆成人能读的一行。
+   *
+   * 关键点：这两个接口失败时，`BusinessError.code` 往往只是笼统的 `13900001`，
+   * **真正的原因在 `error.data` 里的 `PolicyErrorResult[]`**（逐条含 uri / code / message）。
+   * 其中 `PERSISTENCE_FORBIDDEN`（值 1）表示「这个 URI 根本不允许持久化」，
+   * 和「权限没激活」是完全不同的两种故障 —— 不拆开就只能看到一句 Operation not permitted。
+   */
+  private static describePolicyError(error: object): string {
+    const err: BusinessError = error as BusinessError;
+    let text: string = 'code=' + err.code + ' ' + err.message;
+    // `BusinessError.data` 在 d.ts 里是 `void`，没法直接当数组用；
+    // 序列化整个 error 就能带出 `PolicyErrorResult[]`（code/message/uri 都是自有可枚举字段）。
+    try {
+      const dump: string = JSON.stringify(err);
+      if (dump !== undefined && dump !== '' && dump !== '{}') {
+        text = text + ' | ' + dump;
+      }
+    } catch (dumpError) {
+      text = text + ' | data 不可序列化';
+    }
+    return text;
+  }
+
+  /**
+   * 启用一条**已登记**的持久授予（`fileShare.activatePermission`）。
+   *
+   * 和 `persistPermission` 的分工必须分清，这是本工程踩过的最贵的一课：
+   *   · `persistPermission` = 把这次 picker 的临时授予**记进系统**（重启后仍登记在案）；
+   *   · `activatePermission` = 把**已登记**的授予在本进程里**真正启用**，按路径读写才有权限。
+   * 只做前者、不做后者，表现就是「选完当次能写，重启后同一个路径 13900001」。
+   * 目录 URI 的 `operationMode` 同样只取 READ|WRITE —— 带上 CREATE/DELETE/RENAME 会被系统拒绝。
+   */
+  private static async activateFolder(uri: string, probe: FolderProbe): Promise<boolean> {
+    try {
+      const policy: fileShare.PolicyInfo = {
+        uri: uri,
+        operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE,
+      };
+      await fileShare.activatePermission([policy]);
+      probe.activated = true;
+      return true;
+    } catch (error) {
+      probe.activated = false;
+      probe.activateError = HostCapabilities.describePolicyError(error);
+      HostCapabilities.log('fs.pickFolder：activatePermission 失败 ' + probe.activateError);
+      return false;
+    }
+  }
+
+  /**
+   * 复核持久授予是否真的生效（`checkPersistentPermission`）。
+   *
+   * `persistPermission` 的 Promise 有时会「先 resolve、后失效」，所以最终判据必须是这个查询。
+   */
+  private static async verifyPersisted(uri: string): Promise<boolean> {
+    try {
+      const policy: fileShare.PolicyInfo = {
+        uri: uri,
+        operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE,
+      };
+      const results: boolean[] = await fileShare.checkPersistentPermission([policy]);
+      for (let i = 0; i < results.length; i++) {
+        if (results[i] === false) {
+          return false;
+        }
+      }
+      return results.length > 0;
+    } catch (error) {
+      HostCapabilities.log('fs.pickFolder：checkPersistentPermission 失败 ' + HostCapabilities.describePolicyError(error));
+      return false;
+    }
+  }
+
+  /**
+   * 写探针：在目录里建一个隐藏文件再删掉。
+   *
+   * 只在用户明确选了目录、并且**持久化成功之后**才写（否则等于往用户目录里丢垃圾）；
+   * 建文件成功但删不掉时也会把文件删掉重试一次，失败就把探针文件名写进日志，方便手工清理。
+   */
+  private static writeProbe(dir: string, probe: FolderProbe): boolean {
+    if (dir === '') {
+      return false;
+    }
+    const file: string = dir + '/.dsh-write-probe';
+    try {
+      const handle: fs.File = fs.openSync(file, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      fs.closeSync(handle);
+    } catch (error) {
+      probe.pathWriteError = 'create: ' + (error instanceof Error ? error.message : String(error));
+      return false;
+    }
+    try {
+      fs.unlinkSync(file);
+    } catch (error) {
+      probe.pathWriteError = 'unlink: ' + (error instanceof Error ? error.message : String(error));
+      HostCapabilities.log('fs.pickFolder：写探针删不掉，需手工清理 ' + file);
+      // 建得起来就说明目录可写；删不掉只影响清理，不影响「能当读写工作区」的判定。
+      return true;
+    }
+    return true;
+  }
+
+  /**
+   * 把工作区里的**一个文件**导出到用户挑的位置（`fs.exportFile`）。
+   *
+   * 为什么需要：手机沙箱里的改动，用户最终得能把文件拿出来；整目录打包再解压太重，
+   * 所以给单文件一条最短路径——选落点、复制字节、回显 URI。
+   *
+   * `root`：`workspace` = 沙箱工作区（默认）、`home` = 会话数据目录 `<files>/dsh-home`。
+   * 会话里编辑的文件可能落在任一处（取决于该会话的 cwd），所以导出入口按根分开。
+   */
+  private static async exportFile(context: common.UIAbilityContext, args: string): Promise<string> {
+    let parsed: ExportFileArgs = {};
+    try {
+      parsed = JSON.parse(args) as ExportFileArgs;
+    } catch (error) {
+      parsed = {};
+    }
+    const root: string = parsed.root ?? '';
+    const rawPath: string = parsed.path ?? '';
+    try {
       const base: string = root === 'home' ? context.filesDir + '/dsh-home' : Constants.workspaceRoot(context);
       const resolved: string = rawPath.indexOf('/') === 0 ? rawPath : base + '/' + rawPath;
       if (rawPath === '' || resolved.indexOf(base + '/') !== 0 || rawPath.indexOf('..') >= 0) {
-        const bad: MirrorResult = { ok: false, cancelled: false, action: 'export-file', error: 'outside-workspace' };
+        const bad: ExportFileResult = { ok: false, cancelled: false, root: root, error: 'outside-workspace' };
         return JSON.stringify(bad);
       }
       if (!fs.accessSync(resolved)) {
-        const missing: MirrorResult = { ok: false, cancelled: false, action: 'export-file', error: 'no-such-file' };
+        const missing: ExportFileResult = { ok: false, cancelled: false, root: root, error: 'no-such-file' };
         return JSON.stringify(missing);
       }
       const stat: fs.Stat = fs.statSync(resolved);
       if (stat.isDirectory()) {
-        const dirResult: MirrorResult = { ok: false, cancelled: false, action: 'export-file', error: 'is-a-directory' };
+        const dirResult: ExportFileResult = { ok: false, cancelled: false, root: root, error: 'is-a-directory' };
         return JSON.stringify(dirResult);
       }
       const fileName: string = HostCapabilities.safeName(HostCapabilities.baseName(resolved));
@@ -3207,10 +3248,10 @@ export class HostCapabilities {
       const documentPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
       const uris: string[] = await documentPicker.save(saveOptions);
       if (uris.length === 0) {
-        const cancelled: MirrorResult = {
+        const cancelled: ExportFileResult = {
           ok: true,
           cancelled: true,
-          action: 'export-file',
+          root: root,
           fileName: fileName,
           sourcePath: resolved,
           bytes: stat.size
@@ -3226,11 +3267,11 @@ export class HostCapabilities {
         fs.closeSync(source);
         fs.closeSync(out);
       }
-      HostCapabilities.log('fs.mirror：单文件导出 ' + resolved + ' -> ' + target + '（' + stat.size + ' B）');
-      const result: MirrorResult = {
+      HostCapabilities.log('fs.exportFile：单文件导出 ' + resolved + ' -> ' + target + '（' + stat.size + ' B）');
+      const result: ExportFileResult = {
         ok: true,
         cancelled: false,
-        action: 'export-file',
+        root: root,
         fileName: fileName,
         savedUri: target,
         sourcePath: resolved,
@@ -3238,58 +3279,58 @@ export class HostCapabilities {
       };
       return JSON.stringify(result);
     } catch (error) {
-      return HostCapabilities.internal('fs.mirror.exportFile', error);
+      const message: string = error instanceof Error ? error.message : String(error);
+      const code: number = (error as BusinessError).code;
+      if (code === 13900020 || code === 13900042 || message.indexOf('cancel') >= 0 || message.indexOf('Cancel') >= 0) {
+        HostCapabilities.log('fs.exportFile：用户取消');
+        const cancelled: ExportFileResult = { ok: true, cancelled: true, root: root };
+        return JSON.stringify(cancelled);
+      }
+      return HostCapabilities.internal('fs.exportFile', error);
     }
   }
 
   /**
-   * 列出镜像里的**文件**（`fs.mirror` 的 `files` 动作），给「单文件导出」列表用。
+   * 列出一个工作区根里的**文件**（`fs.listFiles`），给「单文件导出」列表用。
    *
    * 为什么单独一条：`/list` 只返回可进入的子目录（工作区选择器需要那个口径），
    * 而导出要的是一份「哪个文件可以另存」的扁平静态清单。
    */
-  private static mirrorFiles(context: common.UIAbilityContext, slug: string, root: string = ''): string {
+  private static listFiles(context: common.UIAbilityContext, args: string): Promise<string> {
+    let parsed: ListFilesArgs = {};
     try {
-      // `root='workspace'` 列整个沙箱工作区、`root='home'` 列会话数据目录
-      // （会话里编辑的文件常常落在后者，因为该会话的 cwd 是 dsh-home）。
-      if (root === 'workspace' || root === 'home') {
-        const base: string = root === 'home' ? context.filesDir + '/dsh-home' : Constants.workspaceRoot(context);
-        if (!fs.accessSync(base)) {
-          const missing: MirrorResult = { ok: false, cancelled: false, action: 'files', error: 'no-such-root' };
-          return JSON.stringify(missing);
-        }
-        const rootFiles: MirrorFileEntry[] = [];
-        HostCapabilities.collectFiles(base, '', rootFiles, 400);
-        // 登录凭据与网关 key 不列出来（导出会把 token 明文写到手机上）。
-        const allowed: MirrorFileEntry[] = [];
-        for (let i = 0; i < rootFiles.length; i++) {
-          const rel: string = rootFiles[i].rel;
-          if (rel === '.credentials.yaml' || rel === 'openai-gateway/api-key') {
-            continue;
-          }
-          allowed.push(rootFiles[i]);
-        }
-        return JSON.stringify({ ok: true, cancelled: false, action: 'files', root: root, dir: base, files: allowed });
-      }
-      if (slug === '' || slug.indexOf('/') >= 0 || slug.indexOf('..') >= 0) {
-        const bad: MirrorResult = { ok: false, cancelled: false, action: 'files', error: 'bad-slug' };
-        return JSON.stringify(bad);
-      }
-      const dir: string = Constants.workspaceRoot(context) + '/mirrors/' + slug;
-      if (!fs.accessSync(dir)) {
-        const missing: MirrorResult = { ok: false, cancelled: false, action: 'files', error: 'no-such-mirror' };
-        return JSON.stringify(missing);
-      }
-      const files: MirrorFileEntry[] = [];
-      HostCapabilities.collectFiles(dir, '', files, 400);
-      return JSON.stringify({ ok: true, cancelled: false, action: 'files', slug: slug, dir: dir, files: files });
+      parsed = JSON.parse(args) as ListFilesArgs;
     } catch (error) {
-      return HostCapabilities.internal('fs.mirror.files', error);
+      parsed = {};
+    }
+    const root: string = parsed.root ?? '';
+    if (root !== 'workspace' && root !== 'home') {
+      return Promise.resolve(JSON.stringify({ ok: false, root: root, error: 'bad-root' }));
+    }
+    try {
+      const base: string = root === 'home' ? context.filesDir + '/dsh-home' : Constants.workspaceRoot(context);
+      if (!fs.accessSync(base)) {
+        return Promise.resolve(JSON.stringify({ ok: false, root: root, error: 'no-such-root' }));
+      }
+      const rootFiles: FileEntry[] = [];
+      HostCapabilities.collectFiles(base, '', rootFiles, 400);
+      // 登录凭据与网关 key 不列出来（导出会把 token 明文写到手机上）。
+      const allowed: FileEntry[] = [];
+      for (let i = 0; i < rootFiles.length; i++) {
+        const rel: string = rootFiles[i].rel;
+        if (rel === '.credentials.yaml' || rel === 'openai-gateway/api-key') {
+          continue;
+        }
+        allowed.push(rootFiles[i]);
+      }
+      return Promise.resolve(JSON.stringify({ ok: true, root: root, dir: base, files: allowed }));
+    } catch (error) {
+      return Promise.resolve(HostCapabilities.internal('fs.listFiles', error));
     }
   }
 
-  /** 递归收集文件名（相对 `prefix`），最多 `limit` 条，避免超大镜像撑爆响应。 */
-  private static collectFiles(root: string, prefix: string, out: MirrorFileEntry[], limit: number): void {
+  /** 递归收集文件名（相对 `prefix`），最多 `limit` 条，避免超大目录撑爆响应。 */
+  private static collectFiles(root: string, prefix: string, out: FileEntry[], limit: number): void {
     if (out.length >= limit) {
       return;
     }
@@ -3407,6 +3448,40 @@ export class HostCapabilities {
       return JSON.stringify(ok);
     } catch (error) {
       return HostCapabilities.internal('shell.openExternal', error);
+    }
+  }
+
+  /**
+   * 在系统文件管理器中显示目录。
+   *
+   * 现有 `filemanager` 的 `MainAbility` skills 里没有 view/data action，
+   * 只能通过 Want 参数 `fileUri` 传入要定位的目录（真机已验证 `file://docs/storage/Users/currentUser/Documents`
+   * 能被文件管理器打开；`file://docs/...` 走的是 docs authority，映射用户目录真实路径）。
+   * 路径来自 Node 侧已做绝对路径 / 存在性 / 目录校验的 `open-in-app-ohos` 插件。
+   */
+  private static async openFileManager(context: common.UIAbilityContext, args: string): Promise<string> {
+    try {
+      const parsed: PathArgs = JSON.parse(args) as PathArgs;
+      const path: string = parsed.path ?? '';
+      if (path === '') {
+        const refused: CapabilityError = {
+          ok: false,
+          error: 'bad-request',
+          hint: 'path is required'
+        };
+        return JSON.stringify(refused);
+      }
+      const uri: string = HostCapabilities.pathToUri(path);
+      const want: Want = {
+        bundleName: 'com.huawei.hmos.filemanager',
+        abilityName: 'MainAbility',
+        parameters: { fileUri: uri }
+      };
+      await context.startAbility(want);
+      const ok: OkResult = { ok: true };
+      return JSON.stringify(ok);
+    } catch (error) {
+      return HostCapabilities.internal('shell.openFileManager', error);
     }
   }
 

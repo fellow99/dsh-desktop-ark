@@ -7,8 +7,8 @@
 > It also runs on **phones**: 0.2.2 is device-verified on a HUAWEI Pura X Max (`HOP-AL10`, HarmonyOS 7.0.0.111 / **API 26**, `deviceType=phone`) — install, payload, conversations, account sign-in, file import and a read-only folder workspace all work. Phone-specific limits are marked in *Capabilities at a glance* and recorded in [`docs/020-手机形态实测记录.md`](docs/020-手机形态实测记录.md).
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-0.2.2-4D6BFE" alt="Version">
-  <img src="https://img.shields.io/badge/dsh-dsh--v0.2.2--rc.3-7C5CFF" alt="dsh version">
+  <img src="https://img.shields.io/badge/release-0.3.0-4D6BFE" alt="Version">
+  <img src="https://img.shields.io/badge/dsh-dsh--v0.3.0--rc.2-7C5CFF" alt="dsh version">
   <img src="https://img.shields.io/badge/HarmonyOS-API%2024%2B-0A59F7" alt="HarmonyOS API 24+">
   <img src="https://img.shields.io/badge/Node-v26.13.0-5FA04E" alt="Node 26.13.0">
   <img src="https://img.shields.io/badge/license-MIT-2EA44F" alt="MIT">
@@ -34,7 +34,7 @@ HarmonyOS gets **two independent editions** with the same shell architecture, th
 | Upstream dsh patches | **0** — profile + bundle layer + audited shims | 13 source patches |
 | Install requirement | none (JIT-free default) | JIT restricted permission (ACL) |
 | Package size | ≈88 MB | Electron-sized (hundreds of MB) |
-| Maturity | 0.2.2 — built (0.2.1 device-verified on HarmonyOS 6.1.0.135 / API 24) | 0.2.2 — built & signed (on-device re-verification pending; 0.2.0 baseline) |
+| Maturity | 0.3.0 — device-verified on HarmonyOS 6.1.0.135 / API 24 (2in1) for startup, plugin market and plugin update; 0.2.2 device-verified on API 24 (2in1) and API 26 (phone) | 0.2.2 — built & signed (on-device re-verification pending; 0.2.0 baseline) |
 
 Neither replaces the other: the Electron edition buys maximum desktop fidelity at the cost of a bundled Chromium and JIT; this edition buys a small payload and a permission-free install at the cost of covering platform gaps in the shim layer.
 
@@ -78,7 +78,7 @@ Known limits: sending is still **half-duplex** (the microphone is closed while a
 
 ## Status
 
-`0.2.2` (`versionCode` 202) — **built** for dsh-v0.2.2-rc.3 on Node 26.13.0. Device-verified on **two forms**: `0.2.1` on HarmonyOS 6.1.0.135 / API 24 (2in1) and `0.2.2` on a **HUAWEI Pura X Max (`HOP-AL10`, HarmonyOS 7.0.0.111 / API 26, `deviceType=phone`)**. On the phone: installs with zero ACLs, the payload self-extracts and reports `ready`, all shims install, `node:sqlite`/FTS5 available, text and image conversations, workspace picker with sandbox + *From file* import, a **read-only workspace from the system folder picker**, account login (browser-based, via the login bridge), plugin install/uninstall through the marketplace, and **installed plugins survive a payload upgrade** (see [`docs/pnpm+dsh-market.md`](docs/pnpm+dsh-market.md) §3.7). Known gaps and their fix points are listed in the capability inventory above.
+`0.3.0` (`versionCode` 300) — **device-verified on HarmonyOS 6.1.0.135 / API 24 (2in1)** for `dsh-v0.3.0-rc.2` on Node 26.13.0: startup, Web UI home, sidebar, plugin market (`dsh-market` 1.88.3) and in-market plugin update (`dsh-better-sidebar` 0.35.1). `0.2.2` was device-verified on **two forms**: `0.2.1` on HarmonyOS 6.1.0.135 / API 24 (2in1) and `0.2.2` on a **HUAWEI Pura X Max (`HOP-AL10`, HarmonyOS 7.0.0.111 / API 26, `deviceType=phone`)**. On the phone: installs with zero ACLs, the payload self-extracts and reports `ready`, all shims install, `node:sqlite`/FTS5 available, text and image conversations, workspace picker with sandbox + *From file* import, a **read-only workspace from the system folder picker**, account login (browser-based, via the login bridge), plugin install/uninstall through the marketplace, and **installed plugins survive a payload upgrade** (see [`docs/pnpm+dsh-market.md`](docs/pnpm+dsh-market.md) §3.7). Known gaps and their fix points are listed in the capability inventory above.
 
 ## Build
 

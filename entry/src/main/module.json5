@@ -82,6 +82,9 @@
       { "name": "ohos.permission.ACCELEROMETER" },
       { "name": "ohos.permission.GET_FILE_ICON" },
       { "name": "ohos.permission.LOCK_WINDOW_CURSOR" },
+      // 「安全访问」目录授予的持久化：把 picker 的一次性授予转成持久授予（`fileShare.persistPermission`），
+      // 让用户在文件选择器里选中的文件夹跨重启仍可读写。normal + system_grant ⇒ 安装即授予，不需 ACL。
+      { "name": "ohos.permission.FILE_ACCESS_PERSIST" },
       // ── 用户授权（normal + user_grant）：装完未授权，由用户在对话框点「请求权限」──────────
       {
         "name": "ohos.permission.READ_WRITE_DOCUMENTS_DIRECTORY",

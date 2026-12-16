@@ -2,9 +2,9 @@
  * `@dsh-ohos/open-in-app` — replacement for the `open-in-app` bundle row.
  *
  * Upstream shape (`packages/host/open-in-app/src/index.ts:45-310`): a FUNCTION
- * plugin (no service) that registers three HTTP routes and asks
- * `ctx.connection.requestRejection(req)` before doing any work. That is exactly
- * what this package keeps; what changes is the launch mechanism:
+ * plugin (no service) that registers three HTTP routes with `auth: 'required'`
+ * and requires an owner peer. That is exactly what this package keeps; what
+ * changes is the launch mechanism:
  * - upstream probes desktop applications and spawns them; HarmonyOS has no such
  *   catalog in the app domain, so the catalog is the single host-mediated
  *   "system" handler;
@@ -15,7 +15,7 @@
  *   `error`/`hint` text — never a fake 200.
  *
  * Routes (same absolute paths as `packages/host/open-in-app/src/shared.ts:11-23`):
- *   GET  /open-in-app/apps        -> { apps: ['system'] }
+ *   GET  /open-in-app/apps        -> { apps: ['system', 'filemanager'] }
  *   GET  /open-in-app/icon/<id>   -> 404 (no host app icons on HarmonyOS)
  *   POST /open-in-app/open        -> 200 {ok:true} | 4xx | 502 {code:'launch-failed'}
  *
@@ -24,7 +24,7 @@
 
 import { stat } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
-import { isAbsolute, relative } from 'node:path'
+import { isAbsolute, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { HostBridgeError, invoke as invokeHost } from '@dsh-ohos/host-bridge'
 
@@ -37,13 +37,16 @@ export const OPEN_IN_APP_OPEN_PATH = '/open-in-app/open'
 export const name = 'open-in-app'
 
 /** Route carrier and trust fence. `subprocess` is not needed on HarmonyOS. */
-export const inject = ['webServer', 'connection']
+export const inject = ['webServer']
 
 /** The only catalog id served on this platform. */
 export const SYSTEM_APP_ID = 'system'
 
+/** 系统文件管理器（工作区右键「在文件夹显示」用；对应 HarmonyOS 自带文件管理器）。 */
+export const FILE_MANAGER_APP_ID = 'filemanager'
+
 /** Catalog served by the apps route. */
-export const APP_CATALOG = Object.freeze([SYSTEM_APP_ID])
+export const APP_CATALOG = Object.freeze([SYSTEM_APP_ID, FILE_MANAGER_APP_ID])
 
 /** Open-route bodies are tiny JSON objects; anything larger is hostile. */
 export const MAX_BODY_BYTES = 64 * 1024
@@ -188,25 +191,19 @@ export function apply(ctx, config = {}) {
       throw new Error(`open-in-app: ${key} must be a number in [1, 600000]`)
     }
   }
-  const connection = ctx.connection
-  if (connection === undefined || typeof connection.requestRejection !== 'function') {
-    throw new Error('open-in-app: ctx.connection.requestRejection is required (the connection capability provides it)')
-  }
-  const rejected = (req, res) => {
-    const rejection = connection.requestRejection(req)
-    if (rejection === undefined) return false
-    res.statusCode = rejection
-    res.end()
-    return true
-  }
+  const forbidden = (res) => sendJson(res, 403, { code: 'forbidden', message: 'owner access required' })
 
   ctx.effect(
     () =>
       ctx.webServer.register({
         kind: 'exact',
+        auth: 'required',
         path: OPEN_IN_APP_APPS_PATH,
-        handler: (req, res) => {
-          if (rejected(req, res)) return
+        handler: (req, res, peer) => {
+          if (peer?.principal.kind !== 'owner') {
+            forbidden(res)
+            return
+          }
           if (req.method !== 'GET') {
             methodNotAllowed(res, 'GET')
             return
@@ -221,9 +218,13 @@ export function apply(ctx, config = {}) {
     () =>
       ctx.webServer.register({
         kind: 'prefix',
+        auth: 'required',
         path: OPEN_IN_APP_ICON_PREFIX_PATH,
-        handler: (req, res) => {
-          if (rejected(req, res)) return
+        handler: (req, res, peer) => {
+          if (peer?.principal.kind !== 'owner') {
+            forbidden(res)
+            return
+          }
           if (req.method !== 'GET') {
             methodNotAllowed(res, 'GET')
             return
@@ -240,9 +241,13 @@ export function apply(ctx, config = {}) {
     () =>
       ctx.webServer.register({
         kind: 'exact',
+        auth: 'required',
         path: OPEN_IN_APP_OPEN_PATH,
-        handler: async (req, res) => {
-          if (rejected(req, res)) return
+        handler: async (req, res, peer) => {
+          if (peer?.principal.kind !== 'owner') {
+            forbidden(res)
+            return
+          }
           if (req.method !== 'POST') {
             methodNotAllowed(res, 'POST')
             return
@@ -270,6 +275,32 @@ export function apply(ctx, config = {}) {
           }
           if (!APP_CATALOG.includes(parsed.app)) {
             sendJson(res, 400, { code: 'bad-request', message: `unknown or unavailable app: ${parsed.app}` })
+            return
+          }
+          if (parsed.app === FILE_MANAGER_APP_ID) {
+            if (parsed.path === '' || !isAbsolute(parsed.path)) {
+              sendJson(res, 400, { code: 'bad-request', message: 'path must be an absolute directory path' })
+              return
+            }
+            const directory = resolve(parsed.path)
+            let isDirectory = false
+            try {
+              isDirectory = (await stat(directory)).isDirectory()
+            } catch {
+              // ENOENT/EACCES 都表示这里没有可显示的目录。
+              isDirectory = false
+            }
+            if (!isDirectory) {
+              sendJson(res, 404, { code: 'not-found', message: `directory does not exist: ${parsed.path}` })
+              return
+            }
+            try {
+              await invokeHost('shell.openFileManager', { path: directory })
+            } catch (error) {
+              sendJson(res, 502, launchFailure(error))
+              return
+            }
+            sendJson(res, 200, { ok: true })
             return
           }
           const target = classifyTarget(parsed.path)
@@ -306,4 +337,3 @@ export function apply(ctx, config = {}) {
     `open-in-app: POST ${OPEN_IN_APP_OPEN_PATH}`,
   )
 }
-

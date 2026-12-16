@@ -38,13 +38,12 @@ async function test(name, fn) {
   }
 }
 
-function fakeContext({ rejection = undefined, loader = undefined } = {}) {
+function fakeContext({ loader = undefined } = {}) {
   const routes = new Map()
   const logs = []
   return {
     routes,
     logs,
-    connection: { rejection, requestRejection() { return this.rejection } },
     webServer: {
       port: 41234,
       getOrigin() {
@@ -87,7 +86,7 @@ function makeResponse() {
 
 await test('metadata: plugin name, inject, path, capability split', () => {
   assert.equal(facts.name, 'facts-ohos')
-  assert.deepEqual(facts.inject, ['webServer', 'connection'])
+  assert.deepEqual(facts.inject, ['webServer'])
   assert.equal(facts.FACTS_PATH, '/_ohos/facts')
   assert.equal(facts.IMPLEMENTED_CAPABILITIES.length, 8)
   assert.equal(facts.PLACEHOLDER_CAPABILITIES.length, 6)
@@ -174,19 +173,18 @@ await test('apply(): disabled by default registers nothing and says so', () => {
   assert.equal(ctx.routes.size, 0)
 })
 
-await test('apply(): enabled registers the exact route, fences 401 and 405', async () => {
-  const ctx = fakeContext({ rejection: 403 })
+await test('apply(): enabled registers the exact route, fences non-owner 403 and 405', async () => {
+  const ctx = fakeContext()
   facts.apply(ctx, { enabled: true })
   const route = ctx.routes.get(`exact:${facts.FACTS_PATH}`)
   assert.ok(route)
   const rejected = makeResponse()
-  route.handler(makeRequest({ method: 'GET' }), rejected)
+  route.handler(makeRequest({ method: 'GET' }), rejected, { principal: { kind: 'guest' } })
   assert.equal(rejected.statusCode, 403)
-  assert.equal(rejected.body, '')
+  assert.equal(JSON.parse(rejected.body).code, 'forbidden')
 
-  ctx.connection.rejection = undefined
   const wrongMethod = makeResponse()
-  route.handler(makeRequest({ method: 'POST' }), wrongMethod)
+  route.handler(makeRequest({ method: 'POST' }), wrongMethod, { principal: { kind: 'owner' } })
   assert.equal(wrongMethod.statusCode, 405)
   assert.equal(wrongMethod.headers.allow, 'GET')
 })
@@ -200,7 +198,7 @@ await test('apply(): GET returns the JSON snapshot with no token value', () => {
   try {
     const route = ctx.routes.get(`exact:${facts.FACTS_PATH}`)
     const response = makeResponse()
-    route.handler(makeRequest({ method: 'GET' }), response)
+    route.handler(makeRequest({ method: 'GET' }), response, { principal: { kind: 'owner' } })
     assert.equal(response.statusCode, 200)
     const payload = JSON.parse(response.body)
     assert.equal(payload.capabilities.hostBridge.placeholders.length, 6)

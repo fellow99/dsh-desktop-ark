@@ -20,6 +20,7 @@
  */
 import { execSync } from 'node:child_process';
 import {
+  copyFileSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -82,15 +83,35 @@ function run(command, cwd) {
 
 function isSymlink(path) {
   try {
-    return lstatSync(path).isSymbolicLink();
+    if (lstatSync(path).isSymbolicLink()) return true;
+    // Windows junction 的 lstat 有时报告为目录，用 realpath 比较兜底。
+    return realpathSync(path).toLowerCase() !== resolve(path).toLowerCase();
   } catch {
     return false;
   }
 }
 
+/**
+ * 复制一棵不含链接的包目录。设备没有 symlink/junction，pnpm 的 workspace
+ * 和 .pnpm 链接必须此前已物化；嵌套 links 会导致 cpSync 反向展开成环，
+ * 所以这里直接跳过所有链接条目，并排除每一层的 node_modules。
+ */
+function copyTreeNoLinks(src, dest, depth = 0) {
+  if (depth > 64) return;
+  mkdirSync(dest, { recursive: true });
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.bin' || entry.name === '.pnpm') continue;
+    const from = join(src, entry.name);
+    const to = join(dest, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) copyTreeNoLinks(from, to, depth + 1);
+    else copyFileSync(from, to);
+  }
+}
+
 /** pnpm 在 Windows 上用 Junction 表达 workspace 链接；落到设备上会失效，故就地换成真实目录。 */
 function materializeLinks(dir, depth = 0, touched = []) {
-  if (depth > 8) return touched;
+  if (depth > 64) return touched;
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -100,16 +121,18 @@ function materializeLinks(dir, depth = 0, touched = []) {
   for (const entry of entries) {
     if (entry.name === '.bin' || entry.name === '.pnpm') continue;
     const full = join(dir, entry.name);
-    if (isSymlink(full)) {
+    if (entry.isSymbolicLink()) {
       try {
         const target = realpathSync(full);
         rmSync(full, { recursive: true, force: true });
-        cpSync(target, full, { recursive: true, dereference: true });
+        if (statSync(target).isDirectory()) copyTreeNoLinks(target, full);
+        else copyFileSync(target, full);
         touched.push(full);
       } catch (error) {
         log(`物化链接失败 ${full}：${error.message}`);
       }
-    } else if (entry.isDirectory()) {
+    }
+    if (entry.isDirectory()) {
       materializeLinks(full, depth + 1, touched);
     }
   }
@@ -181,7 +204,9 @@ function collectNonHoistedDeps(stage) {
     if (existsSync(dest)) return;
     const nested = resolve(pnpmDir, entry, 'node_modules', ...name.split('/'));
     if (!existsSync(nested)) return;
-    cpSync(nested, dest, { recursive: true, dereference: true });
+    const target = realpathSync(nested);
+    if (statSync(target).isDirectory()) copyTreeNoLinks(target, dest);
+    else copyFileSync(target, dest);
     copied.add(name);
   };
   for (const entry of readdirSync(pnpmDir)) {
@@ -343,7 +368,8 @@ function collectGitRuntime(stage) {
       version: '0.0.0',
       description: 'Staging tree for the isomorphic-git closure materialized into @dsh-ohos/git/node_modules.',
     }, null, 2)}\n`);
-    run(`pnpm add isomorphic-git@${ISOMORPHIC_GIT_VERSION} --config.node-linker=hoisted --ignore-scripts`, staging);
+    const storeArg = process.env.DSH_PNPM_STORE_DIR ? ` --store-dir "${process.env.DSH_PNPM_STORE_DIR}"` : '';
+    run(`pnpm add isomorphic-git@${ISOMORPHIC_GIT_VERSION} --config.node-linker=hoisted --ignore-scripts${storeArg}`, staging);
 
     const source = resolve(staging, 'node_modules');
     if (!existsSync(resolve(source, 'isomorphic-git/package.json'))) {
@@ -371,7 +397,7 @@ function collectGitRuntime(stage) {
 const PNPM_VERSION = '10.34.6';
 
 // ── 201-dsh-market：内置插件市场 ────────────────────────────────────────────────────
-const DSH_MARKET_VERSION = '1.73.19';
+const DSH_MARKET_VERSION = '1.88.3';
 const MARKET_ROOT = resolve(ROOT, '../dsh-market');
 
 /** 删掉 pnpm 引擎里非目标平台的产物（copy 导入法不会加载它们），只控体积。 */
@@ -445,7 +471,8 @@ function collectMarketPNPM(stage) {
     `${JSON.stringify({ name: 'pnpm-engine-staging', version: '0.0.0', private: true }, null, 2)}\n`,
   );
   try {
-    run(`pnpm add pnpm@${PNPM_VERSION} --config.node-linker=hoisted --ignore-scripts`, staging);
+    const storeArg = process.env.DSH_PNPM_STORE_DIR ? ` --store-dir "${process.env.DSH_PNPM_STORE_DIR}"` : '';
+    run(`pnpm add pnpm@${PNPM_VERSION} --config.node-linker=hoisted --ignore-scripts${storeArg}`, staging);
     const src = resolve(staging, 'node_modules/pnpm');
     if (!existsSync(resolve(src, 'package.json'))) {
       throw new Error(`pnpm 引擎物化失败（未落地）：${src}`);
@@ -816,7 +843,7 @@ function assertNoLinks(stage) {
 /** 待装配的输入是否成立；不成立时给出下一步命令。 */
 function assertDeployInputs() {
   if (!existsSync(resolve(DSH_ROOT, 'package.json'))) {
-    fail(2, `上游未找到：${DSH_ROOT}`, 'git clone --branch dsh-v0.2.2-rc.3 https://github.com/deepseek-ai/deepseek-harness.git ../deepseek-harness');
+    fail(2, `上游未找到：${DSH_ROOT}`, 'git clone --branch dsh-v0.3.0-rc.2 https://github.com/deepseek-ai/deepseek-harness.git ../deepseek-harness');
   }
   const cliBin = resolve(DSH_ROOT, 'apps/cli/lib/bin.js');
   const sampleLib = resolve(DSH_ROOT, 'packages/core/agent/lib/index.js');
@@ -848,7 +875,8 @@ function deployTree() {
   } else {
     rmSync(WORK, { recursive: true, force: true });
     mkdirSync(WORK, { recursive: true });
-    run(`pnpm --filter @deepseek-ai/dsh deploy --legacy "${target}"`, DSH_ROOT);
+    const storeArg = process.env.DSH_PNPM_STORE_DIR ? ` --store-dir "${process.env.DSH_PNPM_STORE_DIR}"` : '';
+    run(`pnpm --filter @deepseek-ai/dsh deploy --legacy --config.node-linker=hoisted --config.allow-unused-patches=true${storeArg} "${target}"`, DSH_ROOT);
   }
 
   const linked = materializeLinks(resolve(target, 'node_modules'), 0, []);

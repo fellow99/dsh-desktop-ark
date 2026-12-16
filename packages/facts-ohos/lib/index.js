@@ -10,8 +10,8 @@
  * Contract:
  * - config is exactly `{ enabled }`, default `false` (bundle row
  *   `facts-ohos`); when false the plugin registers nothing;
- * - every request goes through `ctx.connection.requestRejection(req)` first —
- *   the same cookie/Host fence as the rest of the web UI (401/403);
+ * - the route uses `auth: 'required'` and requires an owner peer — the same
+ *   authentication fence as the rest of the web UI;
  * - the payload is a snapshot of runtime facts, and NEVER a token: only
  *   non-sensitive `DSH_OHOS_*` entries are exposed, plus an explicit
  *   `redacted` list;
@@ -27,7 +27,7 @@ import { HOST_CAPABILITIES, isAvailable as hostBridgeAvailable } from '@dsh-ohos
 export const name = 'facts-ohos'
 
 /** The route carrier and the authentication fence. */
-export const inject = ['webServer', 'connection']
+export const inject = ['webServer']
 
 /** Exact route path. */
 export const FACTS_PATH = '/_ohos/facts'
@@ -227,20 +227,15 @@ export function apply(ctx, config = {}) {
     }
     return
   }
-  const connection = ctx.connection
-  if (connection === undefined || typeof connection.requestRejection !== 'function') {
-    throw new Error('facts-ohos: ctx.connection.requestRejection is required to authenticate the diagnostics endpoint')
-  }
   ctx.effect(
     () =>
       ctx.webServer.register({
         kind: 'exact',
+        auth: 'required',
         path: FACTS_PATH,
-        handler: (req, res) => {
-          const rejection = connection.requestRejection(req)
-          if (rejection !== undefined) {
-            res.statusCode = rejection
-            res.end()
+        handler: (req, res, peer) => {
+          if (peer?.principal.kind !== 'owner') {
+            sendJson(res, 403, { code: 'forbidden', message: 'owner access required' })
             return
           }
           if (req.method !== 'GET') {
@@ -259,4 +254,3 @@ export function apply(ctx, config = {}) {
     `facts: GET ${FACTS_PATH}`,
   )
 }
-
