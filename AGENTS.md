@@ -99,6 +99,24 @@
 - **构建**：`node scripts/assemble-payload.mjs --deploy --apply` → `bash scripts/build-hap.sh` → `hdc app install -r entry/build/default/outputs/default/entry-default-signed.hap`。
 - 每项能力须对照 `docs/鸿蒙环境能力清单-0.2.1.md` 诚实标注状态（✅ / ⚠️ / ❌），**不伪造能力**。
 
+### CI 口径（未签名 HAP 构建，`.github/workflows/build-hap.yml`）
+
+- **触发**：push main / tag `v*` / PR / `workflow_dispatch`。tag 推送 → 完整构建并由
+  `softprops/action-gh-release@v2` 发 GitHub Release；main/PR/dispatch → 只留 Actions artifact（7 天）。
+- **产物**：`dsh-desktop-ark-<ver>-<sha8>-unsigned.hap` + `.sha256`；Release 正文首行注明
+  「未签名 HAP —— 装机前请自行签名」（签名材料零入库纪律，CI 不持有任何证书/口令）。
+- **签名面**：入库版 `build-profile.json5` 的 `signingConfigs` 必须为 `[]`（材料由 hvigorfile.ts
+  从 `signing.<SIGN_MODE>.local.json` 或环境变量仅内存注入）。曾误提交本地调试材料，CI 守门步
+  grep `"signingConfigs": []`，命中才继续。
+- **CI 克隆兄弟工程**：`../deepseek-harness`（tag `dsh-v0.3.0-rc.2`，CI 内先构建
+  `build:lib:host`/`build:lib:client`/`build:web` 再装配载荷）、`../dsh-market`（tag `v1.88.1`，
+  `npm ci && npm run build`）。
+- **工具链**：`ErBWs/setup-ohos@v2`（6.1.1.280）+ Node 24（PATH 末尾夺回优先）+ pnpm 11.28.5 +
+  JDK 17；`ohpm install` 装 `@fellow99/node-bridge` + `@fellow99/node-runtime@26.13.0`（中心仓）。
+- **踩坑备忘**：`permissions` 只能写在 workflow/job 级（step 级会导致整个工作流被 GitHub 拒解析，
+  run 无声失败）。CI 不跑 `build-hap.sh`（其 `cygpath` 为 Windows 口径），改为内联等价步骤；
+  `set-inspect.mjs 19229`（debug 调试口）与 `sync-payload`/`package-payload` 与脚本同口径。
+
 ---
 
 ## 七、技能自检与快速索引
