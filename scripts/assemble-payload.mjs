@@ -98,7 +98,7 @@ function materializeLinks(dir, depth = 0, touched = []) {
     return touched;
   }
   for (const entry of entries) {
-    if (entry.name === '.bin' || entry.name === '.pnpm') continue;
+    if (entry.name === '.pnpm') continue;
     const full = join(dir, entry.name);
     if (isSymlink(full)) {
       try {
@@ -987,6 +987,12 @@ function overlay(stage) {
 
 function assertStage(stage) {
   const checks = [];
+  // 链接终扫（第二轮物化）：workspace 包补全与 pnpm 安装会引入「晚于」首轮物化
+  // 的链接（嵌套 node_modules 子包、.bin 垫片）。Linux 下 pnpm deploy 产真实 symlink，
+  // Windows 下为 Junction——首轮 materializeLinks 在这些链接存在之前已跑过，必须再扫
+  // 一轮才能过 assertNoLinks（幂等：真实文件目录不受影响）。
+  const touched = materializeLinks(stage, 0, []);
+  if (touched.length > 0) log(`链接终扫物化 ${touched.length} 处`);
   const dshManifest = resolve(stage, 'node_modules/@deepseek-ai/dsh/package.json');
   checks.push(['@deepseek-ai/dsh 存在', existsSync(dshManifest)]);
   checks.push([
