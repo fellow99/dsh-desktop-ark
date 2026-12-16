@@ -50,18 +50,6 @@ jobs:
           ( cd ../dsh-market && npm ci && npm run build )
           ls ../dsh-market/lib/index.js
 
-      - name: Build dsh (lib host + client + web dist)
-        run: |
-          set -euo pipefail
-          # assemble-payload --deploy 的 assertDeployInputs 要求上游已构建完整
-          # （apps/cli/lib、packages/*/lib、apps/web/dist）。CI=true 让 pnpm/tsdown
-          # 在无 TTY 下自动处理模块重建与依赖检查。
-          ( cd ../deepseek-harness && CI=true pnpm install )
-          ( cd ../deepseek-harness && CI=true pnpm run build:lib:host )
-          ( cd ../deepseek-harness && CI=true pnpm run build:lib:client )
-          ( cd ../deepseek-harness && CI=true pnpm run build:web )
-          ls ../deepseek-harness/apps/web/dist/index.html
-
       # ── 工具链 ──────────────────────────────────────────────────────────────
       - name: Setup HarmonyOS Command Line Tools (6.1.1.280)
         id: hos
@@ -96,6 +84,19 @@ jobs:
         run: |
           echo "DEVECO_SDK_HOME=${{ steps.hos.outputs.HOS_SDK_HOME }}" >> "$GITHUB_ENV"
           echo "DEVECO_NODE_HOME=$(dirname '${{ steps.hos.outputs.HOS_SDK_HOME }}')/tool/node/bin" >> "$GITHUB_ENV"
+
+      - name: Build dsh (lib host + client + web dist)
+        run: |
+          set -euo pipefail
+          # assemble-payload --deploy 的 assertDeployInputs 要求上游已构建完整
+          # （apps/cli/lib、packages/*/lib、apps/web/dist）。CI=true 让 pnpm/tsdown
+          # 在无 TTY 下自动处理模块重建与依赖检查。
+          # 必须在 pnpm/Node24 就绪之后执行（曾误放在工具链步之前，pnpm 尚未上 PATH）。
+          ( cd ../deepseek-harness && CI=true pnpm install )
+          ( cd ../deepseek-harness && CI=true pnpm run build:lib:host )
+          ( cd ../deepseek-harness && CI=true pnpm run build:lib:client )
+          ( cd ../deepseek-harness && CI=true pnpm run build:web )
+          ls ../deepseek-harness/apps/web/dist/index.html
 
       # ── 签名面守门：签名材料零入库纪律 ──────────────────────────────────
       # 入库版 build-profile.json5 的 signingConfigs 必须为 []；hvigorfile.ts 无材料
