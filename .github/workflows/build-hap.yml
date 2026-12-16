@@ -1,0 +1,189 @@
+name: Build HAP (unsigned)
+
+# 触发口径（与 dsh-desktop-hos 同构）：
+#   - push main / PR / workflow_dispatch → 只构建并上传 Actions artifact（留存，不发 Release）
+#   - push v* tag → 完整构建 + softprops/action-gh-release 发 GitHub Release（未签名 HAP + .sha256）
+# 注意：permissions 只能写在 workflow / job 级 —— step 级写 permissions 会让 GitHub
+# 拒解析整个工作流（run 无声失败、无 step 执行；本地 YAML/bash 校验全绿也发现不了，
+# 只有 workflow_dispatch 422 才暴露）。tag 事件才需要 contents: write，main/PR 只读。
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-hap-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 上游 dsh 钉版（与 verify-upstream.mjs 的 EXPECTED_TAG 同源）
+  DSH_TAG: dsh-v0.3.0-rc.2
+  # dsh-market 钉版（assemble-payload.mjs 内 DSH_MARKET_VERSION=1.88.1 同源断言）
+  MARKET_TAG: v1.88.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── 兄弟工程（工作区 ../ 布局在本工程内即成立） ─────────────────────────
+      - name: Clone deepseek-harness (dsh upstream, tag-pinned)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$DSH_TAG" https://github.com/deepseek-ai/deepseek-harness.git ../deepseek-harness
+          ( cd ../deepseek-harness && git describe --tags HEAD ) > ../dsh-tag.assert
+          echo "dsh upstream: $(cat ../dsh-tag.assert)"
+          node scripts/verify-upstream.mjs
+
+      - name: Clone dsh-market (tag-pinned) and build
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$MARKET_TAG" https://github.com/dsh-market/dsh-market.git ../dsh-market
+          ( cd ../dsh-market && npm ci && npm run build )
+          ls ../dsh-market/lib/index.js
+
+      - name: Build dsh (lib host + client + web dist)
+        run: |
+          set -euo pipefail
+          # assemble-payload --deploy 的 assertDeployInputs 要求上游已构建完整
+          # （apps/cli/lib、packages/*/lib、apps/web/dist）。CI=true 让 pnpm/tsdown
+          # 在无 TTY 下自动处理模块重建与依赖检查。
+          ( cd ../deepseek-harness && CI=true pnpm install )
+          ( cd ../deepseek-harness && CI=true pnpm run build:lib:host )
+          ( cd ../deepseek-harness && CI=true pnpm run build:lib:client )
+          ( cd ../deepseek-harness && CI=true pnpm run build:web )
+          ls ../deepseek-harness/apps/web/dist/index.html
+
+      # ── 工具链 ──────────────────────────────────────────────────────────────
+      - name: Setup HarmonyOS Command Line Tools (6.1.1.280)
+        id: hos
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: 6.1.1.280
+          cache: true
+
+      - name: Setup Node 24
+        id: node24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup pnpm 11.28.5
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.5
+
+      # CLI 内置 Node 18 会盖过 setup-node 的 Node 24（后者先入 PATH）；
+      # 追加到 $GITHUB_PATH 末尾使其夺回优先权（dsh 构建要求 Node ^24.22.3+）。
+      - name: Restore Node 24 PATH priority
+        run: echo "${{ steps.node24.outputs.node-path }}" >> "$GITHUB_PATH"
+
+      - name: Setup JDK 17 (hvigor JVM tasks; unsigned build skips SignHap)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Toolchain env
+        run: |
+          echo "DEVECO_SDK_HOME=${{ steps.hos.outputs.HOS_SDK_HOME }}" >> "$GITHUB_ENV"
+          echo "DEVECO_NODE_HOME=$(dirname '${{ steps.hos.outputs.HOS_SDK_HOME }}')/tool/node/bin" >> "$GITHUB_ENV"
+
+      # ── 签名面守门：签名材料零入库纪律 ──────────────────────────────────
+      # 入库版 build-profile.json5 的 signingConfigs 必须为 []；hvigorfile.ts 无材料
+      # 注入时如实产出未签名包（entry-default-unsigned.hap）。
+      - name: Sign surface guard
+        run: |
+          grep -q '"signingConfigs": \[\]' build-profile.json5 || {
+            echo "::error:: build-profile.json5 的 signingConfigs 必须为空（签名材料零入库）" >&2
+            exit 1
+          }
+          echo "signing surface clean: signingConfigs = []"
+
+      - name: ohpm install (node-bridge + node-runtime @fellow99)
+        run: ohpm install
+
+      # ── 构建链（本地口径：assemble-payload --deploy --apply → hvigorw assembleHap） ─
+      - name: set inspect port (debug=19229)
+        run: node scripts/set-inspect.mjs 19229
+
+      - name: sync payload scripts (resfile)
+        run: node scripts/sync-payload.mjs
+
+      - name: package payload (dsh.tar.gz)
+        run: node scripts/package-payload.mjs
+
+      - name: assemble payload (--deploy --apply：物化 dsh 运行树 + 裁剪 + 垫片)
+        run: node scripts/assemble-payload.mjs --deploy --apply
+
+      - name: hvigorw assembleHap (debug，未签名)
+        run: hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
+
+      - name: Assert unsigned HAP + SHA-256 + upload artifact
+        id: artifact
+        run: |
+          set -euo pipefail
+          HAP=entry/build/default/outputs/default/entry-default-unsigned.hap
+          if [ ! -f "$HAP" ]; then
+            echo "::error:: 未签名 HAP 缺失：$HAP"
+            ls -la entry/build/default/outputs/default/ 2>/dev/null || true
+            exit 1
+          fi
+          ls -l "$HAP"
+          TAG="${GITHUB_REF_NAME:-manual}"
+          VER="${TAG#v}"
+          SHA8="$(echo "$GITHUB_SHA" | cut -c1-8)"
+          NAME="dsh-desktop-ark-${VER}-${SHA8}-unsigned.hap"
+          cp "$HAP" "$NAME"
+          sha256sum "$NAME" > "${NAME}.sha256"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          cat "${NAME}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-hap-${{ github.run_id }}
+          path: |
+            dsh-desktop-ark-*-unsigned.hap
+            dsh-desktop-ark-*-unsigned.hap.sha256
+          retention-days: 7
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-hap-${{ github.run_id }}
+          path: dist
+
+      - name: Publish GitHub Release (unsigned HAP + sha256)
+        uses: softprops/action-gh-release@v2
+        with:
+          name: DSH Desktop Ark ${{ github.ref_name }}
+          body: |
+            ## ⚠️ 未签名 HAP —— 装机前请自行签名
+
+            CI 产出**未签名**包（签名材料零入库纪律）。装机前需自行签名其一：
+
+            1. DevEco Studio：打开本工程 → File → Project Structure → Signing Configs → 勾选
+               「自动生成签名」（debug Profile 绑定你的账号/设备）后 Build Hap；或
+            2. 命令行：准备 `signing.debug.local.json`（gitignored）后执行
+               `bash scripts/build-hap.sh --debug`，产出 `entry-default-signed.hap`。
+
+            - bundleName：`top.fellow99.dsh.DshDesktopArk`
+            - 本 Edition 默认 JIT-free（`compat`）构建，侧载无需受限权限
+            - 附件 `.sha256` 为产物校验和
+          files: |
+            dist/*.hap
+            dist/*.sha256
