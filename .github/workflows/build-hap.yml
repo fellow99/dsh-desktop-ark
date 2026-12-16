@@ -82,8 +82,13 @@ jobs:
 
       - name: Toolchain env
         run: |
-          echo "DEVECO_SDK_HOME=${{ steps.hos.outputs.HOS_SDK_HOME }}" >> "$GITHUB_ENV"
-          echo "DEVECO_NODE_HOME=$(dirname '${{ steps.hos.outputs.HOS_SDK_HOME }}')/tool/node/bin" >> "$GITHUB_ENV"
+          # ErBWs/setup-ohos 把 HOS_SDK_HOME 注入为步骤环境变量（非 step output），
+          # 必须用进程环境取值；step-output 表达式会取到空值，写出的相对路径会让
+          # hvigorw/SDK 解析错位。
+          SDK="${HOS_SDK_HOME:-}"
+          [ -n "$SDK" ] || { echo "::error:: HOS_SDK_HOME 未注入（setup-ohos 环境变量缺失）"; exit 1; }
+          echo "DEVECO_SDK_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "DEVECO_NODE_HOME=$(dirname "$SDK")/tool/node/bin" >> "$GITHUB_ENV"
 
       - name: Build dsh (lib host + client + web dist)
         run: |
