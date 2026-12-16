@@ -107,7 +107,14 @@ function materializeLinks(dir, depth = 0, touched = []) {
         cpSync(target, full, { recursive: true, dereference: true });
         touched.push(full);
       } catch (error) {
-        log(`物化链接失败 ${full}：${error.message}`);
+        // 目标不存在的坏链接（跨目录搬运后的 .bin 垫片即此类）：设备端无法使用，
+        // 直接删除；留下会让 assertNoLinks 失败。
+        try {
+          rmSync(full, { force: true });
+          log(`坏链接已删除 ${full}：${error.message}`);
+        } catch (rmError) {
+          log(`物化链接失败 ${full}：${rmError.message}`);
+        }
       }
     } else if (entry.isDirectory()) {
       materializeLinks(full, depth + 1, touched);
