@@ -1,22 +1,11 @@
 {
   "app": {
-    // 签名材料不入库：由 hvigorfile.ts 从 signing.<mode>.local.json 或环境变量注入；
-    // 都没有时产出未签名包（编译验证不依赖密钥）。
-    "signingConfigs": [
-      {
-        "name": "default",
-        "type": "HarmonyOS",
-        "material": {
-          "certpath": "C:\\Users\\fello\\.ohos\\config\\default_dsh-desktop-ark_tXvAZEZrB1tC-VVopM0QnQ39QpLRkTe1VBHa79z1THY=.cer",
-          "keyAlias": "debugKey",
-          "keyPassword": "0000001A07236888ABA0C71235983425F9E849F8852C752C68DA6E20B3D3092F2549342C95D1E0DE1CBF",
-          "profile": "C:\\Users\\fello\\.ohos\\config\\default_dsh-desktop-ark_tXvAZEZrB1tC-VVopM0QnQ39QpLRkTe1VBHa79z1THY=.p7b",
-          "signAlg": "SHA256withECDSA",
-          "storeFile": "C:\\Users\\fello\\.ohos\\config\\default_dsh-desktop-ark_tXvAZEZrB1tC-VVopM0QnQ39QpLRkTe1VBHa79z1THY=.p12",
-          "storePassword": "0000001AA7C9D08AF8C4EF1127267326AC1D8E53EC23A67C7092D49DC99C5EBF1E6957C2733288A08F34"
-        }
-      }
-    ],
+    // 签名材料不入库（零入库纪律）：signingConfigs 必须为 []。
+    // 签名材料来源优先级（hvigorfile.ts）：① CERTPATH/STORE_FILE/... 环境变量
+    // ② signing.<SIGN_MODE>.local.json（gitignored）；两者都无 ⇒ 产出未签名包。
+    // 本地调试：在 DevEco「自动生成签名」或填写 signing.debug.local.json 后，
+    // hvigorfile 会以仅内存方式注入，绝不写回本文件。
+    "signingConfigs": [],
     "products": [
       {
         "name": "default",
