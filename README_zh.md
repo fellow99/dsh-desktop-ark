@@ -117,6 +117,7 @@ Error Message: Invalid CEN header (invalid zip64 extra data field size)
 | [真机调试记录](docs/010-真机调试记录.md) | 真机上踩了什么坑、怎么定位的 |
 | [手机形态实测记录](docs/020-手机形态实测记录.md) | 在手机上跑这一版：`--jitless` 自检、登录、只读文件夹工作区、实测数字 |
 | [语音通话面板](docs/030-语音通话面板.md) | 玻璃球通话：录音/VAD、云端与离线识别、云端朗读、读回复判据、设置文件、排障清单 |
+| [连接设置](docs/031-连接设置.md) | 本机 Host / 远程 Host、远程地址与 Cookie 规则、切回入口、真机登录与发送链路验证 |
 | [JIT 与 ACL](docs/ACL配置.md) · [无 JIT 决策](docs/119-jitless-方案决策.md) | 两种运行时形态各自的代价 |
 | [规格文档](specs/README.md) | 14 个规格模块（013、101–108、110、119、202、204、205）与门禁 |
 

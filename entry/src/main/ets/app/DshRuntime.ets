@@ -87,6 +87,11 @@ export class DshRuntime {
     return { phase: this.phase, message: this.message, detail: this.detail, url: this.url };
   }
 
+  /** 本机 Node 是否已发起启动（远程模式从未启动时为 false）。 */
+  isLaunched(): boolean {
+    return this.launched;
+  }
+
   /**
    * 启动一次（幂等）。
    * @param context - UIAbility 上下文
@@ -213,6 +218,9 @@ export class DshRuntime {
 
   /** 通知运行时退出（不拦截系统终止；进程内无优雅停止接口） */
   shutdown(reason: string): void {
+    if (!this.launched) {
+      return;
+    }
     this.phase = LaunchPhase.STOPPING;
     this.message = '正在退出…';
     this.emit();

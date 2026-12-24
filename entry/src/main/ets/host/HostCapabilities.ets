@@ -1,4 +1,4 @@
-import { BusinessError, zlib } from '@kit.BasicServicesKit';
+import { BusinessError, emitter, zlib } from '@kit.BasicServicesKit';
 import { abilityAccessCtrl, bundleManager, common, PermissionRequestResult, Permissions, Want } from '@kit.AbilityKit';
 import { fileIo as fs, fileShare, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
@@ -9,6 +9,27 @@ import { audio } from '@kit.AudioKit';
 import { HostBridge } from '@fellow99/node-bridge';
 import { Constants } from '../common/Constants';
 import { resolve as resolveNodeMode } from '../common/NodeMode';
+import {
+  ConnectionMode,
+  ConnectionSettings,
+  CONNECTION_SETTINGS_EVENT,
+  normalizeRemoteUrl,
+  readConnectionSettings,
+  writeConnectionSettings
+} from '../common/ConnectionSettings';
+
+const TAG: string = 'HostCapabilities';
+
+interface ConnectionSetInput {
+  mode?: string;
+  remoteUrl?: string;
+}
+
+interface ConnectionReply {
+  ok: boolean;
+  mode?: ConnectionMode;
+  remoteUrl?: string;
+}
 
 /** 能量门给出的三种边沿。*/
 export enum CallEdge { None, Start, End }
@@ -563,6 +584,8 @@ export class HostCapabilities {
     host.register('perm.openAppInfo', (_args: string): Promise<string> => HostCapabilities.openAppInfo(context));
     host.register('shell.openExternal', (args: string): Promise<string> => HostCapabilities.openExternal(context, args));
     host.register('shell.openFileManager', (args: string): Promise<string> => HostCapabilities.openFileManager(context, args));
+    host.register('connection.get', (_args: string): string => HostCapabilities.connectionGet(context));
+    host.register('connection.set', (args: string): string => HostCapabilities.connectionSet(context, args));
     // 图像规范化（S4 的像素后端）：SharpPipeline 的每个像素操作都走这里。
     host.register('image.normalize', (args: string): Promise<string> => HostCapabilities.normalizeImage(context, args));
     // 系统文件选择器（手机形态下「文档/下载」目录授权被平台白名单挡住时的唯一可行入口）。
@@ -2728,7 +2751,7 @@ export class HostCapabilities {
   private static capabilities(): CapabilityStatus[] {
     const implemented: string[] = [
       'runtime.facts', 'log.hilog', 'perm.check', 'perm.request', 'perm.openAppInfo', 'shell.openExternal',
-      'shell.openFileManager',
+      'shell.openFileManager', 'connection.get', 'connection.set',
       'image.normalize', 'fs.pickFiles'
     ];
     const pending: string[] = [
@@ -3490,6 +3513,77 @@ export class HostCapabilities {
       bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION
     );
     return info.appInfo.accessTokenId;
+  }
+
+  private static connectionGet(context: common.UIAbilityContext): string {
+    try {
+      const settings: ConnectionSettings = readConnectionSettings(context);
+      const reply: ConnectionReply = {
+        ok: true,
+        mode: settings.mode,
+        remoteUrl: settings.remoteUrl
+      };
+      return JSON.stringify(reply);
+    } catch (error) {
+      return HostCapabilities.internal('connection.get', error);
+    }
+  }
+
+  private static connectionSet(context: common.UIAbilityContext, args: string): string {
+    let parsed: ConnectionSetInput;
+    try {
+      parsed = JSON.parse(args) as ConnectionSetInput;
+    } catch (error) {
+      const invalid: CapabilityError = {
+        ok: false,
+        error: 'bad-args',
+        hint: 'connection.set expects a JSON object'
+      };
+      return JSON.stringify(invalid);
+    }
+    const modeValue: string = parsed.mode ?? '';
+    if (modeValue !== 'local' && modeValue !== 'remote') {
+      const invalid: CapabilityError = {
+        ok: false,
+        error: 'bad-args',
+        hint: 'mode must be local or remote'
+      };
+      return JSON.stringify(invalid);
+    }
+    const mode: ConnectionMode = modeValue === 'remote' ? 'remote' : 'local';
+    const remoteUrl: string = normalizeRemoteUrl(parsed.remoteUrl ?? '');
+    if (mode === 'remote' && remoteUrl === '') {
+      const invalid: CapabilityError = {
+        ok: false,
+        error: 'bad-args',
+        hint: 'remoteUrl must be an http(s) origin'
+      };
+      return JSON.stringify(invalid);
+    }
+    const settings: ConnectionSettings = { mode: mode, remoteUrl: remoteUrl };
+    if (!writeConnectionSettings(context, settings)) {
+      const failed: CapabilityError = {
+        ok: false,
+        error: 'internal',
+        hint: 'connection.set: failed to write settings'
+      };
+      return JSON.stringify(failed);
+    }
+    // 让 HTTP 响应先回到 Web UI，再切换 ArkWeb 页面；否则本机请求会被导航中断。
+    setTimeout((): void => {
+      try {
+        emitter.emit(CONNECTION_SETTINGS_EVENT, { data: { payload: JSON.stringify(settings) } });
+      } catch (error) {
+        const failed: BusinessError = error as BusinessError;
+        hilog.warn(0x0000, TAG, 'connection.set emit failed: %{public}s', failed.message);
+      }
+    }, 150);
+    const reply: ConnectionReply = {
+      ok: true,
+      mode: settings.mode,
+      remoteUrl: settings.remoteUrl
+    };
+    return JSON.stringify(reply);
   }
 
   private static internal(name: string, error: Object): string {

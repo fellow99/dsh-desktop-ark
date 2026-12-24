@@ -1,6 +1,6 @@
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, emitter } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import BuildProfile from 'BuildProfile';
@@ -8,6 +8,15 @@ import { Constants } from '../common/Constants';
 import { DshRuntime, LaunchPhase, LaunchSnapshot } from '../app/DshRuntime';
 import { Probe } from '../app/Probe';
 import { HostCapabilities, PlayResult } from '../host/HostCapabilities';
+import {
+  ConnectionMode,
+  ConnectionSettings,
+  CONNECTION_SETTINGS_EVENT,
+  normalizeRemoteUrl,
+  originOfUrl,
+  readConnectionSettings,
+  writeConnectionSettings
+} from '../common/ConnectionSettings';
 import {
   CloudVoiceSettings,
   defaultVoiceSettings,
@@ -147,6 +156,7 @@ struct Index {
   private runtime: DshRuntime = DshRuntime.get();
   private attached: boolean = false;
   private historyCleared: boolean = false;
+  private bootEnded: boolean = false;
   private pendingUrl: string = '';
   // 页面加载尝试次数：加载失败会带着这个计数重试（最多 10 次），用于扛住
   // 「Host 刚 ready、监听还没接上连接」的窗口期。
@@ -156,6 +166,14 @@ struct Index {
   @State statusText: string = '正在启动…';
   @State detail: string = '';
   @State showOverlay: boolean = true;
+  @State remoteMode: boolean = false;
+  private remoteOrigin: string = '';
+  private localUrl: string = '';
+  @State connectionVisible: boolean = false;
+  @State connectionMode: string = 'local';
+  @State connectionUrl: string = '';
+  @State connectionNote: string = '';
+  private connectionListenerRegistered: boolean = false;
 
   // 半双工通话（A 方案）：点「说话」录 6 。。识别 。送进当前会话 。等回。。朗读。
   @State callVisible: boolean = false;
@@ -275,33 +293,27 @@ struct Index {
     } catch (error) {
       this.duplexOn = false;
     }
-    // ArkWeb 会把 127.0.0.1 上的 Cookie 一路攒下来；积累过多后请求头超过 Node 的 16KB 上限，
-    // 本地服务直接回 431，页面就停在 arkweb-error 白屏（2026-11-23 真机复现，重启也不恢复）。
-    // 本地 DSH 的登录凭据在 URL token 与会话存储里，Cookie 用不上，启动时清一次。
-    try {
-      webview.WebCookieManager.clearAllCookiesSync();
-    } catch (error) {
-      hilog.warn(Constants.HILOG_DOMAIN, Constants.HILOG_TAG, 'clearAllCookies 失败：%{public}s',
-        error instanceof Error ? error.message : String(error));
+    this.listenConnectionSettings();
+    const connection: ConnectionSettings = readConnectionSettings(context);
+    this.connectionMode = connection.mode;
+    this.connectionUrl = connection.remoteUrl;
+    if (connection.mode === 'remote' && connection.remoteUrl !== '') {
+      this.applyRemoteMode(connection.remoteUrl);
+      return;
     }
-    // 首次换包名迁移要先把随包的 dsh-home 解出来，否则宿主会读到半套数据直接启动失败。
-    HostCapabilities.awaitHomeImport(context).then((): void => {
-      this.runtime.launch(context, (snapshot: LaunchSnapshot): void => {
-        this.phase = snapshot.phase;
-        this.statusText = snapshot.message;
-        this.detail = snapshot.detail;
-        if (snapshot.url !== '') {
-          this.pendingUrl = snapshot.url;
-          this.showOverlay = false;
-          this.loadPending();
-        } else if (snapshot.phase === LaunchPhase.FAILED) {
-          this.showOverlay = true;
-        }
-      });
-    });
+    this.startLocalHost(context);
   }
 
   aboutToDisappear(): void {
+    if (this.connectionListenerRegistered) {
+      try {
+        emitter.off(CONNECTION_SETTINGS_EVENT);
+      } catch (error) {
+        const failed: BusinessError = error as BusinessError;
+        hilog.warn(Constants.HILOG_DOMAIN, Constants.HILOG_TAG, '注销连接设置事件失败：%{public}s', failed.message);
+      }
+      this.connectionListenerRegistered = false;
+    }
     if (this.chromeTimer !== -1) {
       clearInterval(this.chromeTimer);
       this.chromeTimer = -1;
@@ -312,6 +324,192 @@ struct Index {
     }
   }
 
+  private listenConnectionSettings(): void {
+    if (this.connectionListenerRegistered) {
+      return;
+    }
+    try {
+      emitter.on(CONNECTION_SETTINGS_EVENT, (event: emitter.EventData): void => {
+        this.onConnectionSettingsChanged(event);
+      });
+      this.connectionListenerRegistered = true;
+    } catch (error) {
+      const failed: BusinessError = error as BusinessError;
+      hilog.warn(Constants.HILOG_DOMAIN, Constants.HILOG_TAG, '监听连接设置事件失败：%{public}s', failed.message);
+    }
+  }
+
+  private onConnectionSettingsChanged(event: emitter.EventData): void {
+    const data: Record<string, Object> | undefined = event.data;
+    if (data === undefined) {
+      return;
+    }
+    const raw: Object | undefined = data['payload'];
+    if (raw === undefined || raw === null) {
+      return;
+    }
+    let settings: ConnectionSettings;
+    try {
+      settings = JSON.parse(String(raw)) as ConnectionSettings;
+    } catch (error) {
+      hilog.warn(Constants.HILOG_DOMAIN, Constants.HILOG_TAG, '连接设置事件解析失败：%{public}s',
+        error instanceof Error ? error.message : String(error));
+      return;
+    }
+    const mode: ConnectionMode = settings.mode === 'remote' ? 'remote' : 'local';
+    const url: string = normalizeRemoteUrl(settings.remoteUrl ?? '');
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.connectionMode = mode;
+    this.connectionUrl = url;
+    this.connectionNote = '';
+    if (mode === 'remote' && url !== '') {
+      this.applyRemoteMode(url);
+      return;
+    }
+    this.connectionVisible = false;
+    if (!this.remoteMode && this.runtime.isLaunched()) {
+      return;
+    }
+    this.startLocalHost(context);
+  }
+
+  /** 只清 127.0.0.1 的 Cookie，保留远程 DSH 的登录 Cookie。 */
+  private clearLocalCookies(): void {
+    const localOrigin: string = 'http://127.0.0.1/';
+    try {
+      const raw: string = webview.WebCookieManager.fetchCookieSync(localOrigin);
+      if (raw === '') {
+        return;
+      }
+      const parts: string[] = raw.split(';');
+      for (let i = 0; i < parts.length; i++) {
+        const pair: string = parts[i].trim();
+        const eq: number = pair.indexOf('=');
+        if (eq <= 0) {
+          continue;
+        }
+        const name: string = pair.substring(0, eq).trim();
+        if (name === '') {
+          continue;
+        }
+        try {
+          webview.WebCookieManager.configCookieSync(localOrigin,
+            `${name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`);
+        } catch (error) {
+          hilog.warn(Constants.HILOG_DOMAIN, Constants.HILOG_TAG, '清本机 Cookie 失败：%{public}s',
+            error instanceof Error ? error.message : String(error));
+        }
+      }
+    } catch (error) {
+      // 没有 127.0.0.1 的 Cookie 时 fetch 会抛 17100002，按无需清理处理。
+      hilog.debug(Constants.HILOG_DOMAIN, Constants.HILOG_TAG, '读取本机 Cookie 失败：%{public}s',
+        error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private startLocalHost(context: common.UIAbilityContext): void {
+    this.remoteMode = false;
+    this.remoteOrigin = '';
+    this.pendingUrl = '';
+    this.phase = LaunchPhase.IDLE;
+    this.statusText = '正在启动…';
+    this.detail = '';
+    this.showOverlay = true;
+    this.loadAttempts = 0;
+    this.historyCleared = false;
+    this.callVisible = false;
+    this.callEntryShown = false;
+    this.settingsVisible = false;
+    this.connectionVisible = false;
+    this.clearLocalCookies();
+    // 首次换包名迁移要先把随包的 dsh-home 解出来，否则宿主会读到半套数据直接启动失败。
+    HostCapabilities.awaitHomeImport(context).then((): void => {
+      this.runtime.launch(context, (snapshot: LaunchSnapshot): void => {
+        this.onLocalSnapshot(snapshot);
+      });
+    });
+  }
+
+  private onLocalSnapshot(snapshot: LaunchSnapshot): void {
+    if (snapshot.url !== '') {
+      this.localUrl = snapshot.url;
+    }
+    if (this.remoteMode) {
+      // 本机 Host 在后台启动完成时不要把远程页面顶掉，切回本机时直接复用。
+      return;
+    }
+    this.phase = snapshot.phase;
+    this.statusText = snapshot.message;
+    this.detail = snapshot.detail;
+    if (snapshot.url !== '') {
+      this.pendingUrl = snapshot.url;
+      this.showOverlay = false;
+      this.loadPending();
+    } else if (snapshot.phase === LaunchPhase.FAILED) {
+      this.showOverlay = true;
+    }
+  }
+
+  private applyRemoteMode(url: string): void {
+    this.remoteMode = true;
+    this.remoteOrigin = originOfUrl(url);
+    this.pendingUrl = url;
+    this.loadAttempts = 0;
+    this.historyCleared = false;
+    this.phase = LaunchPhase.PROBING;
+    this.statusText = '正在连接远程 DSH…';
+    this.detail = '';
+    this.showOverlay = true;
+    this.callVisible = false;
+    this.callEntryShown = false;
+    this.settingsVisible = false;
+    this.connectionVisible = false;
+    if (this.attached) {
+      this.loadPending();
+    }
+  }
+
+  private openConnectionSettings(): void {
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    if (this.callVisible) {
+      this.callTurnId++;
+      this.callVisible = false;
+      this.callState = 'idle';
+      this.callStatus = '点「说话」，说完自动发送';
+      HostCapabilities.stopSpeakForCall(context);
+      HostCapabilities.stopCaptionForCall();
+    }
+    const settings: ConnectionSettings = readConnectionSettings(context);
+    this.connectionMode = settings.mode;
+    this.connectionUrl = settings.remoteUrl;
+    this.connectionNote = '';
+    this.connectionVisible = true;
+    this.settingsVisible = false;
+  }
+
+  private saveConnectionSettings(): void {
+    const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const mode: ConnectionMode = this.connectionMode === 'remote' ? 'remote' : 'local';
+    const url: string = normalizeRemoteUrl(this.connectionUrl);
+    if (mode === 'remote' && url === '') {
+      this.connectionNote = '请输入有效的远程地址，例如 http://192.168.1.13:6025';
+      return;
+    }
+    const settings: ConnectionSettings = { mode: mode, remoteUrl: url };
+    if (!writeConnectionSettings(context, settings)) {
+      this.connectionNote = '保存失败：写不进运行目录，检查存储权限';
+      return;
+    }
+    this.connectionUrl = url;
+    this.connectionMode = mode;
+    this.connectionVisible = false;
+    if (mode === 'remote') {
+      this.applyRemoteMode(url);
+    } else {
+      this.startLocalHost(context);
+    }
+  }
+
   private loadPending(): void {
     if (!this.attached || this.pendingUrl === '') {
       return;
@@ -319,6 +517,19 @@ struct Index {
     const url: string = this.pendingUrl;
     this.loadAttempts++;
     const attempt: number = this.loadAttempts;
+    if (this.remoteMode) {
+      // 远程地址由用户填写，可能是 Tailscale/HTTPS；不做本机探活，避免探活请求卡住时
+      // 遮罩一直盖在 Web 上。页面自己的失败由 onErrorReceive 处理。
+      this.showOverlay = false;
+      try {
+        this.controller.loadUrl(url);
+      } catch (error) {
+        const message: string = error instanceof Error ? error.message : String(error);
+        this.detail = `loadUrl 失败：${message}`;
+        this.showOverlay = true;
+      }
+      return;
+    }
     // 加载前先探活：Host 刚写 ready.json 时监听可能还没开始接受连接，这时直接 loadUrl
     // 会落到 ArkWeb 的 arkweb-error 错误页（整页白屏，而且不会自己恢复——真机上出现过）。
     // 等它真能连上（HEAD 通）再加载，最多等 2 秒。
@@ -331,6 +542,9 @@ struct Index {
         console.warn(`[DSH_DESKTOP_ARK] 探活未通过，仍然尝试加载：${url}`);
       }
       try {
+        if (this.remoteMode) {
+          this.showOverlay = false;
+        }
         this.controller.loadUrl(url);
       } catch (error) {
         const message: string = error instanceof Error ? error.message : String(error);
@@ -351,7 +565,9 @@ struct Index {
   }
 
   private exitApp(): void {
-    this.runtime.shutdown('user-exit');
+    if (this.runtime.isLaunched()) {
+      this.runtime.shutdown('user-exit');
+    }
     const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
     context.terminateSelf().catch((error: BusinessError): void => {
       this.detail = `退出失败：${error.message}`;
@@ -512,7 +728,7 @@ struct Index {
   }
 
   private probeChrome(): void {
-    if (this.showOverlay || this.callVisible) {
+    if (this.showOverlay || this.callVisible || this.remoteMode) {
       return;
     }
     const probeId: number = ++this.chromeProbeId;
@@ -1826,7 +2042,10 @@ struct Index {
         // 导航围栏（FR-UI-003 / FR-103-008）：只放行本机服务；外链交给系统。
         .onLoadIntercept((event: OnLoadInterceptEvent): boolean => {
           const url: string = event.data.getRequestUrl();
-          if (url === 'about:blank' || url.startsWith('http://127.0.0.1:') || url.startsWith('data:')) {
+          const localAllowed: boolean = !this.remoteMode && url.startsWith('http://127.0.0.1:');
+          const remoteAllowed: boolean = this.remoteMode && this.remoteOrigin !== ''
+            && originOfUrl(url) === this.remoteOrigin;
+          if (url === 'about:blank' || localAllowed || remoteAllowed || url.startsWith('data:')) {
             return false;
           }
           this.openExternal(url);
@@ -1846,10 +2065,8 @@ struct Index {
           // 重试前顺手清一次 Cookie（本地服务用不到 Cookie），比直接白屏好。
           if (this.loadAttempts < 10) {
             this.detail = `页面加载失败：${info}（重试中 ${this.loadAttempts}/10）`;
-            try {
-              webview.WebCookieManager.clearAllCookiesSync();
-            } catch (error) {
-              // 清不掉也照样重试。
+            if (!this.remoteMode) {
+              this.clearLocalCookies();
             }
             setTimeout((): void => {
               this.loadPending();
@@ -1861,9 +2078,41 @@ struct Index {
         })
         .onControllerAttached((): void => {
           this.attached = true;
-          this.loadPending();
+          hilog.info(Constants.HILOG_DOMAIN, Constants.HILOG_TAG, 'web attached remote=%{public}s attempts=%{public}d',
+            String(this.remoteMode), this.loadAttempts);
+          // 远程模式启动时 boot.html 还没加载完，此时 loadUrl 会被原始页面覆盖；
+          // 等 boot.html 的 onPageEnd 再加载远程地址（见 onPageEnd）。
+          if (!this.remoteMode) {
+            this.loadPending();
+          } else if (this.bootEnded) {
+            this.loadPending();
+          } else {
+            // 兜底：某些版本 boot.html 的 onPageEnd 不会对 rawfile 页面触发，
+            // 控制器就绪后短暂等待再加载远程地址，避免一直停在 PROBING。
+            setTimeout((): void => {
+              if (this.remoteMode && this.attached && this.loadAttempts === 0) {
+                this.loadPending();
+              }
+            }, 600);
+          }
         })
-        .onPageEnd((): void => {
+        .onPageEnd((event: OnPageEndEvent): void => {
+          hilog.info(Constants.HILOG_DOMAIN, Constants.HILOG_TAG, 'page end url=%{public}s remote=%{public}s attempts=%{public}d',
+            event.url, String(this.remoteMode), this.loadAttempts);
+          this.bootEnded = true;
+          if (this.remoteMode && this.loadAttempts === 0) {
+            if (!this.attached) {
+              return;
+            }
+            this.loadPending();
+            return;
+          }
+          if (this.remoteMode) {
+            this.phase = LaunchPhase.READY;
+            this.statusText = '已连接远程 DSH';
+            this.detail = '';
+            this.showOverlay = false;
+          }
           this.startChromeWatch();
           this.startThemeWatch();
           // 只清一次：清掉启动页（boot.html），不打。dsh 前端自身的回退栈。
@@ -1889,6 +2138,28 @@ struct Index {
           Text(this.statusText)
             .fontSize(16)
             .textAlign(TextAlign.Center)
+          Text(this.remoteMode ? `远程模式：${this.pendingUrl}` : '本机模式')
+            .fontSize(12)
+            .fontColor('#6B7280')
+            .textAlign(TextAlign.Center)
+          Button('连接设置')
+            .width(160)
+            .height(40)
+            .backgroundColor('#E5E7EB')
+            .fontColor('#111827')
+            .onClick((): void => {
+              this.openConnectionSettings();
+            })
+          if (this.remoteMode && this.phase === LaunchPhase.PROBING) {
+            Button('重试连接')
+              .width(160)
+              .height(40)
+              .backgroundColor('#0F766E')
+              .fontColor('#FFFFFF')
+              .onClick((): void => {
+                this.applyRemoteMode(this.pendingUrl);
+              })
+          }
 
           if (this.detail !== '') {
             Scroll() {
@@ -1923,8 +2194,30 @@ struct Index {
         .backgroundColor('#FFFFFF')
       }
 
+      // 远程模式下的常驻连接入口：语音通话依赖本机 Host，远程模式不显示通话球。
+      if (!this.showOverlay && this.remoteMode && !this.connectionVisible) {
+        Column() {
+          Text('连接')
+            .fontSize(13)
+            .fontColor('#0F766E')
+            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .borderRadius(16)
+            .backgroundColor('#F0FDFA')
+            .shadow({ radius: 8, color: '#26000000', offsetY: 2 })
+            .onClick((): void => {
+              this.openConnectionSettings();
+            })
+        }
+        .width('100%')
+        .height('100%')
+        .padding({ top: 54, left: 16, right: 18 })
+        .alignItems(HorizontalAlign.End)
+        .justifyContent(FlexAlign.Start)
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
+
       // 通话入口：悬浮在输入框上方的空白处，可拖动。透明容器只让按钮接收点击，页面其余部分照常响应。
-      if (!this.showOverlay && !this.callVisible && this.callEntryShown) {
+      if (!this.showOverlay && !this.remoteMode && !this.callVisible && this.callEntryShown) {
         Column() {
           // 透明玻璃球：整个球面（本体渐变 + 左上局部反光斑 + 高光核 + 右下内壁反射 + 描边 + 线条话筒）
           // 都画在 ic_phone_glass.svg 里，避免 ArkUI 各属性叠加时出现灰杠/不透材质。
@@ -2402,6 +2695,99 @@ struct Index {
         .alignItems(HorizontalAlign.Center)
         .backgroundColor('#B3000000')
       }
+
+      if (this.connectionVisible) {
+        Column() {
+          Column({ space: 12 }) {
+            Row() {
+              Text('连接设置')
+                .fontSize(20)
+                .fontWeight(FontWeight.Medium)
+              Blank()
+              Text('收起')
+                .fontSize(13)
+                .fontColor('#0F766E')
+                .onClick((): void => {
+                  this.connectionVisible = false;
+                })
+            }
+            .width('100%')
+
+            Text('本机使用应用自带的 DSH Host；远程连接 PC 上运行的 DSH。')
+              .fontSize(12)
+              .fontColor('#6B7280')
+              .width('100%')
+
+            Row({ space: 8 }) {
+              this.chipConnectionMode('本机 Host', 'local')
+              this.chipConnectionMode('远程 Host', 'remote')
+            }
+            .width('100%')
+
+            if (this.connectionMode === 'remote') {
+              Column({ space: 4 }) {
+                Text('远程 DSH 地址')
+                  .fontSize(12)
+                  .fontColor('#6B7280')
+                  .width('100%')
+                TextInput({ text: this.connectionUrl, placeholder: 'http://192.168.1.13:6025' })
+                  .fontSize(13)
+                  .height(42)
+                  .onChange((value: string): void => {
+                    this.connectionUrl = value;
+                  })
+              }
+              .width('100%')
+              Text('只保存 scheme://host[:port]；连接后在 DSH 登录页输入登录令牌或打开远程连接链接。')
+                .fontSize(10)
+                .fontColor('#9CA3AF')
+                .width('100%')
+            } else {
+              Text('本机模式不依赖 PC，会自动启动应用内 Node Host。')
+                .fontSize(11)
+                .fontColor('#6B7280')
+                .width('100%')
+            }
+
+            if (this.connectionNote !== '') {
+              Text(this.connectionNote)
+                .fontSize(11)
+                .fontColor('#B91C1C')
+                .width('100%')
+            }
+
+            Row({ space: 10 }) {
+              Button('保存并连接')
+                .layoutWeight(1)
+                .height(46)
+                .backgroundColor('#0F766E')
+                .fontColor('#FFFFFF')
+                .onClick((): void => {
+                  this.saveConnectionSettings();
+                })
+              Button('取消')
+                .layoutWeight(1)
+                .height(46)
+                .backgroundColor('#E5E7EB')
+                .fontColor('#111827')
+                .onClick((): void => {
+                  this.connectionVisible = false;
+                })
+            }
+            .width('100%')
+          }
+          .width('92%')
+          .padding(20)
+          .borderRadius(18)
+          .backgroundColor('#FFFFFF')
+          .shadow({ radius: 24, color: '#33000000', offsetY: 6 })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor('#B3000000')
+      }
     }
     .width('100%')
     .height('100%')
@@ -2561,6 +2947,21 @@ struct Index {
     this.vtTtsVoice = settings.cloud.ttsVoice;
     this.settingsNote = '';
     this.settingsVisible = true;
+  }
+
+  /** 连接模式芯片。*/
+  @Builder
+  chipConnectionMode(label: string, value: string) {
+    Text(label)
+      .fontSize(12)
+      .fontColor(this.connectionMode === value ? '#0B3B34' : '#374151')
+      .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+      .margin({ right: 6, bottom: 6 })
+      .borderRadius(14)
+      .backgroundColor(this.connectionMode === value ? '#7FD3C4' : '#F1F5F4')
+      .onClick((): void => {
+        this.connectionMode = value;
+      })
   }
 
   /** 保存设置到 `<files>/runtime/voice-settings.json`（Node 侧路由读同一份）。*/

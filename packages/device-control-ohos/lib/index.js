@@ -8,6 +8,7 @@
  * 不暴露任意 shell；端口发现只做本机握手识别，不读取凭据。
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { HostBridgeError, invoke as invokeHost } from '@dsh-ohos/host-bridge'
 import { DeviceControl, validPort, validSessionId } from './controller.js'
 
 export const name = 'device-control-ohos'
@@ -17,7 +18,11 @@ const MAX_TEXT = 12000
 const STATE_BODY_LIMIT = 1024
 const AUTH_BODY_LIMIT = 1024
 const CONSENT_BODY_LIMIT = 1024
+const CONNECTION_BODY_LIMIT = 1024
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::ffff:127.0.0.1', '::1'])
+
+/** 连接设置路由：本机面板读写「本机 Host / 远程 Host」模式。 */
+export const CONNECTION_PATH = '/device-control/connection'
 
 /** @param {import('node:http').IncomingMessage} req */
 function isLocalRequest(req) {
@@ -161,6 +166,63 @@ function registerRoutes(ctx, controller) {
       }
     },
   }), 'device-control: state route')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    auth: 'required',
+    path: CONNECTION_PATH,
+    handler: async (req, res, peer) => {
+      if (peer?.principal.kind !== 'owner') {
+        forbidden(res)
+        return
+      }
+      if (!isLocalRequest(req)) {
+        sendJson(res, 403, { ok: false, error: '仅允许本机页面访问' })
+        return
+      }
+      if (req.method === 'GET') {
+        try {
+          const reply = await invokeHost('connection.get', {})
+          sendJson(res, 200, reply)
+        } catch (error) {
+          sendJson(res, 502, {
+            ok: false,
+            code: 'connection-unavailable',
+            error: error instanceof Error ? error.message : String(error),
+            ...(error instanceof HostBridgeError && error.hostError !== undefined ? { detail: error.hostError } : {}),
+          })
+        }
+        return
+      }
+      if (!requireJsonPost(req, res)) return
+      const parsed = await readJsonBody(req, CONNECTION_BODY_LIMIT)
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { ok: false, error: parsed.error })
+        return
+      }
+      const mode = typeof parsed.body.mode === 'string' ? parsed.body.mode : ''
+      const remoteUrl = typeof parsed.body.remoteUrl === 'string' ? parsed.body.remoteUrl : ''
+      if (mode !== 'local' && mode !== 'remote') {
+        sendJson(res, 400, { ok: false, error: 'mode 必须是 local 或 remote' })
+        return
+      }
+      if (mode === 'remote' && remoteUrl.trim() === '') {
+        sendJson(res, 400, { ok: false, error: '远程模式需要填写 DSH 地址' })
+        return
+      }
+      try {
+        const reply = await invokeHost('connection.set', { mode, remoteUrl })
+        sendJson(res, 200, reply)
+      } catch (error) {
+        sendJson(res, 502, {
+          ok: false,
+          code: 'connection-save-failed',
+          error: error instanceof Error ? error.message : String(error),
+          ...(error instanceof HostBridgeError && error.hostError !== undefined ? { detail: error.hostError } : {}),
+        })
+      }
+    },
+  }), 'device-control: connection route')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',

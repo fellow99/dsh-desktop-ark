@@ -48,6 +48,21 @@ window.__ModuleLoader__.load({
       authAlready: '已授权，无需重复操作。',
       authNeedPort: '请先查找或填写本机调试端口。',
       authFailed: '认证失败：{error}',
+      connectionMode: '连接模式',
+      connectionLocal: '本机 Host',
+      connectionRemote: '远程 Host',
+      connectionDescLocal: '本机使用应用自带的 DSH Host；远程连接 PC 上运行的 DSH。',
+      connectionDescRemote: '连接后在 DSH 登录页输入登录令牌，或打开远程连接链接。',
+      connectionUrl: '远程 DSH 地址',
+      connectionUrlPlaceholder: 'http://192.168.1.13:6025',
+      connectionSaveLocal: '保存（本机 Host）',
+      connectionSaveRemote: '保存并连接',
+      connectionSaving: '正在保存…',
+      connectionLoadFailed: '读取连接设置失败：{error}',
+      connectionSaveFailed: '保存连接设置失败：{error}',
+      connectionSavedLocal: '已保存本机 Host 模式。',
+      connectionSavedRemote: '已保存，正在连接远程 Host…',
+      connectionUrlRequired: '请填写远程 DSH 地址。',
     }
     const en = {
       sidebar: 'Devices & connections',
@@ -86,6 +101,21 @@ window.__ModuleLoader__.load({
       authAlready: 'Already authorized; no need to repeat.',
       authNeedPort: 'Find or enter the local debugging port first.',
       authFailed: 'Authorization failed: {error}',
+      connectionMode: 'Connection mode',
+      connectionLocal: 'Local Host',
+      connectionRemote: 'Remote Host',
+      connectionDescLocal: 'Local uses the DSH Host bundled with this app; Remote connects to DSH running on a PC.',
+      connectionDescRemote: 'After connecting, enter the login token on the DSH login page or open the remote connection link.',
+      connectionUrl: 'Remote DSH address',
+      connectionUrlPlaceholder: 'http://192.168.1.13:6025',
+      connectionSaveLocal: 'Save (Local Host)',
+      connectionSaveRemote: 'Save and connect',
+      connectionSaving: 'Saving…',
+      connectionLoadFailed: 'Could not load connection settings: {error}',
+      connectionSaveFailed: 'Could not save connection settings: {error}',
+      connectionSavedLocal: 'Saved Local Host mode.',
+      connectionSavedRemote: 'Saved; connecting to the Remote Host…',
+      connectionUrlRequired: 'Enter the remote DSH address.',
     }
 
     const C = {
@@ -186,6 +216,10 @@ window.__ModuleLoader__.load({
       const [authBusy, setAuthBusy] = React.useState(false)
       const [scanning, setScanning] = React.useState(false)
       const [authText, setAuthText] = React.useState('')
+      const [connectionMode, setConnectionMode] = React.useState('local')
+      const [connectionUrl, setConnectionUrl] = React.useState('')
+      const [connectionBusy, setConnectionBusy] = React.useState(false)
+      const [connectionNote, setConnectionNote] = React.useState('')
       const editedPort = React.useRef(false)
       const settingsWrite = React.useRef(Promise.resolve())
 
@@ -224,6 +258,29 @@ window.__ModuleLoader__.load({
         }
         void saveSettings({ draftPort: value })
       }
+
+      React.useEffect(() => {
+        let active = true
+        const loadConnection = async () => {
+          try {
+            const response = await fetch('/device-control/connection', { cache: 'no-store' })
+            let result = null
+            try { result = await response.json() } catch (_error) { result = null }
+            if (!active) return
+            if (response.ok && result && result.ok) {
+              setConnectionMode(result.mode === 'remote' ? 'remote' : 'local')
+              setConnectionUrl(typeof result.remoteUrl === 'string' ? result.remoteUrl : '')
+            } else {
+              const detail = result && (result.hint || result.error) ? (result.hint || result.error) : `HTTP ${response.status}`
+              setConnectionNote(msg(t, 'connectionLoadFailed', { error: detail }))
+            }
+          } catch (error) {
+            if (active) setConnectionNote(msg(t, 'connectionLoadFailed', { error: error instanceof Error ? error.message : String(error) }))
+          }
+        }
+        void loadConnection()
+        return () => { active = false }
+      }, [])
 
       React.useEffect(() => {
         let active = true
@@ -351,6 +408,39 @@ window.__ModuleLoader__.load({
         void saveSettings({ autoReconnect: !autoReconnect })
       }
 
+      const saveConnection = async () => {
+        if (connectionBusy) return
+        const mode = connectionMode === 'remote' ? 'remote' : 'local'
+        const url = connectionUrl.trim()
+        if (mode === 'remote' && url.length === 0) {
+          setConnectionNote(t('connectionUrlRequired'))
+          return
+        }
+        setConnectionBusy(true)
+        setConnectionNote(t('connectionSaving'))
+        try {
+          const response = await fetch('/device-control/connection', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ mode, remoteUrl: url }),
+          })
+          let result = null
+          try { result = await response.json() } catch (_error) { result = null }
+          if (response.ok && result && result.ok) {
+            const savedMode = result.mode === 'remote' ? 'remote' : 'local'
+            setConnectionMode(savedMode)
+            setConnectionUrl(typeof result.remoteUrl === 'string' ? result.remoteUrl : '')
+            setConnectionNote(savedMode === 'remote' ? t('connectionSavedRemote') : t('connectionSavedLocal'))
+          } else {
+            const detail = result && (result.hint || result.error) ? (result.hint || result.error) : `HTTP ${response.status}`
+            setConnectionNote(msg(t, 'connectionSaveFailed', { error: detail }))
+          }
+        } catch (error) {
+          setConnectionNote(msg(t, 'connectionSaveFailed', { error: error instanceof Error ? error.message : String(error) }))
+        } finally {
+          setConnectionBusy(false)
+        }
+      }
+
       const pageStyle = {
         padding: 16, height: '100%', minHeight: '100%', boxSizing: 'border-box',
         background: 'transparent', color: C.text, overflowY: 'auto', WebkitOverflowScrolling: 'touch',
@@ -384,6 +474,74 @@ window.__ModuleLoader__.load({
         ? (consent ? t('statusConsentOn') : t('statusConsentOff'))
         : t('statusHint')
       const consentActive = authenticated && consent
+
+      const modeChipStyle = (active) => ({
+        flex: 1, height: 36, boxSizing: 'border-box',
+        border: active ? 0 : `1px solid ${C.border}`, borderRadius: 10,
+        background: active ? C.brand : 'transparent', color: active ? C.onBrand : C.text,
+        fontSize: 14, fontWeight: active ? 600 : 400,
+        cursor: connectionBusy ? 'default' : 'pointer', opacity: connectionBusy ? 0.55 : 1,
+      })
+      const chooseConnectionMode = (mode) => {
+        setConnectionMode(mode)
+        setConnectionNote('')
+      }
+      const remoteUrlField = h('input', {
+        type: 'text', name: 'dsh-remote-url', autoComplete: 'off', spellCheck: false,
+        'aria-label': t('connectionUrl'), placeholder: t('connectionUrlPlaceholder'),
+        value: connectionUrl,
+        onChange: (event) => {
+          const raw = event && event.target ? event.target.value : ''
+          setConnectionUrl(String(raw || ''))
+          setConnectionNote('')
+        },
+        onKeyDown: (event) => {
+          if (event && event.key === 'Enter') {
+            event.preventDefault()
+            void saveConnection()
+          }
+        },
+        style: {
+          width: '100%', height: 40, boxSizing: 'border-box', padding: '0 12px',
+          border: `1px solid ${C.border}`, borderRadius: 10, background: C.input,
+          color: C.text, fontSize: 14, outline: 'none',
+        },
+      })
+      const connectionSection = h(Card, { title: t('connectionMode') },
+        h('div', { style: { padding: '4px 16px 14px' } },
+          h('div', { style: { display: 'flex', gap: 8, marginBottom: 10 } },
+            h('button', {
+              type: 'button', disabled: connectionBusy,
+              'aria-pressed': connectionMode === 'local',
+              onClick: () => chooseConnectionMode('local'),
+              style: modeChipStyle(connectionMode === 'local'),
+            }, t('connectionLocal')),
+            h('button', {
+              type: 'button', disabled: connectionBusy,
+              'aria-pressed': connectionMode === 'remote',
+              onClick: () => chooseConnectionMode('remote'),
+              style: modeChipStyle(connectionMode === 'remote'),
+            }, t('connectionRemote'))),
+          h('div', {
+            style: {
+              fontSize: 12, lineHeight: '18px', color: C.sub,
+              marginBottom: connectionMode === 'remote' ? 10 : 0,
+            },
+          }, connectionMode === 'remote' ? t('connectionDescRemote') : t('connectionDescLocal')),
+          connectionMode === 'remote' ? remoteUrlField : null,
+          h('button', {
+            type: 'button', disabled: connectionBusy,
+            onClick: () => { void saveConnection() },
+            style: {
+              width: '100%', height: 40, marginTop: 12, border: 0, borderRadius: 10,
+              background: C.brand, color: C.onBrand, fontSize: 14, fontWeight: 600,
+              cursor: connectionBusy ? 'default' : 'pointer', opacity: connectionBusy ? 0.55 : 1,
+            },
+          }, connectionBusy ? t('connectionSaving') : (connectionMode === 'remote' ? t('connectionSaveRemote') : t('connectionSaveLocal'))),
+          connectionNote.length > 0 ? h('div', {
+            role: 'status',
+            style: { marginTop: 8, fontSize: 12, lineHeight: '18px', color: C.sub, whiteSpace: 'pre-line' },
+          }, connectionNote) : null))
 
       const statusRow = h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, padding: '12px 16px' } },
         h('span', {
@@ -452,6 +610,7 @@ window.__ModuleLoader__.load({
           h('div', { style: headerStyle },
             h('button', { type: 'button', style: backStyle, onClick: props.close, 'aria-label': t('back') }, `← ${t('back')}`),
             h('h1', { style: titleStyle }, t('title'))),
+          connectionSection,
           localSection))
     }
 

@@ -117,6 +117,7 @@ Run `bash scripts/build-hap.sh --debug` to get `entry-default-signed.hap`, which
 | [On-device notes](docs/010-真机调试记录.md) | What broke on the device and how it was diagnosed |
 | [Phone-form test record](docs/020-手机形态实测记录.md) | Running this edition on a phone: `--jitless` self-check, login, read-only folder workspace, measured numbers |
 | [Voice call panel](docs/030-语音通话面板.md) | The orb: capture/VAD, cloud and offline transcription, cloud speech out, reply-detection rules, settings file, troubleshooting |
+| [Connection settings](docs/031-连接设置.md) | Local Host vs Remote Host, remote address and Cookie rules, switch-back entry, device-verified login/send chain |
 | [JIT and ACL](docs/ACL配置.md) · [JIT-less decision](docs/119-jitless-方案决策.md) | The two runtime forms and what each costs |
 | [Specifications](specs/README.md) | 14 spec modules (013, 101–108, 110, 119, 202, 204, 205) with plans and gates |
 
