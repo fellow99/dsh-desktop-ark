@@ -108,8 +108,8 @@
 - **签名面**：入库版 `build-profile.json5` 的 `signingConfigs` 必须为 `[]`（材料由 hvigorfile.ts
   从 `signing.<SIGN_MODE>.local.json` 或环境变量仅内存注入）。曾误提交本地调试材料，CI 守门步
   grep `"signingConfigs": []`，命中才继续。
-- **CI 克隆兄弟工程**：`../deepseek-harness`（tag `dsh-v0.3.0-rc.2`，CI 内先构建
-  `build:lib:host`/`build:lib:client`/`build:web` 再装配载荷）、`../dsh-market`（tag `v1.88.1`，
+- **CI 克隆兄弟工程**：`../deepseek-harness`（tag `dsh-v0.3.0-rc.5`，CI 内先构建
+  `build:lib:host`/`build:lib:client`/`build:web` 再装配载荷）、`../dsh-market`（tag `v1.88.11`，
   `npm ci && npm run build`）。
 - **工具链**：`ErBWs/setup-ohos@v2`（6.1.1.280）+ Node 24（PATH 末尾夺回优先）+ pnpm 11.28.5 +
   JDK 17；`ohpm install` 装 `@fellow99/node-bridge` + `@fellow99/node-runtime@26.13.0`（中心仓）。
