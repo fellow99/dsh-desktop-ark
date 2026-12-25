@@ -99,21 +99,10 @@ function failurePayload(error) {
 
 /**
  * 注册全部路由。
- * @param {import('@deepseek-ai/cordis').Context} ctx - 已注入 `webServer` / `connection` 的作用域
+ * @param {import('@deepseek-ai/cordis').Context} ctx - 已注入 `webServer` 的作用域
  * @param {import('./index.js').OhosDirectoryPicker} picker
  */
 export function registerPickerRoutes(ctx, picker) {
-  const connection = ctx.connection
-  if (connection === undefined || typeof connection.requestRejection !== 'function') {
-    throw new Error('workspace-picker: ctx.connection.requestRejection is required')
-  }
-  const rejected = (req, res) => {
-    const rejection = connection.requestRejection(req)
-    if (rejection === undefined) return false
-    res.statusCode = rejection
-    res.end()
-    return true
-  }
 
   /** 根清单 + 每个根的授权状态（`granted: null` = 无法判定）。 */
   ctx.effect(
@@ -121,8 +110,8 @@ export function registerPickerRoutes(ctx, picker) {
       ctx.webServer.register({
         kind: 'exact',
         path: `${PICKER_ROUTE_PREFIX}/roots`,
+        auth: 'required',
         handler: async (req, res) => {
-          if (rejected(req, res)) return
           if (req.method !== 'GET') {
             sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use GET' } })
             return
@@ -150,8 +139,8 @@ export function registerPickerRoutes(ctx, picker) {
       ctx.webServer.register({
         kind: 'exact',
         path: `${PICKER_ROUTE_PREFIX}/list`,
+        auth: 'required',
         handler: async (req, res) => {
-          if (rejected(req, res)) return
           if (req.method !== 'POST') {
             sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use POST' } })
             return
@@ -179,8 +168,8 @@ export function registerPickerRoutes(ctx, picker) {
       ctx.webServer.register({
         kind: 'exact',
         path: `${PICKER_ROUTE_PREFIX}/create`,
+        auth: 'required',
         handler: async (req, res) => {
-          if (rejected(req, res)) return
           if (req.method !== 'POST') {
             sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use POST' } })
             return
@@ -207,8 +196,8 @@ export function registerPickerRoutes(ctx, picker) {
       ctx.webServer.register({
         kind: 'exact',
         path: `${PICKER_ROUTE_PREFIX}/permission`,
+        auth: 'required',
         handler: async (req, res) => {
-          if (rejected(req, res)) return
           if (req.method !== 'POST') {
             sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use POST' } })
             return
@@ -230,8 +219,8 @@ export function registerPickerRoutes(ctx, picker) {
       ctx.webServer.register({
         kind: 'exact',
         path: `${PICKER_ROUTE_PREFIX}/permission/request`,
+        auth: 'required',
         handler: async (req, res) => {
-          if (rejected(req, res)) return
           if (req.method !== 'POST') {
             sendJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'use POST' } })
             return

@@ -718,7 +718,7 @@ export const name = 'workspace-picker'
  */
 export function apply(ctx, config) {
   const picker = new OhosDirectoryPicker(ctx, config ?? {})
-  ctx.inject(['webServer', 'connection'], (scoped) => registerPickerRoutes(scoped, picker))
+  ctx.inject(['webServer'], (scoped) => registerPickerRoutes(scoped, picker))
 }
 
 export default apply
