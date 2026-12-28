@@ -10,7 +10,7 @@
 
 **DSH Desktop · HarmonyOS Edition** — 在鸿蒙 2in1 / 平板（API 24）上用**系统 ArkWeb** 渲染官方未改动的 dsh Web UI，dsh Host 跑在**进程内真实 Node.js 运行时**（libnode v26.13.0）。**无 Electron、无捆绑 Chromium、无 ArkUI 重写。**
 
-- **版本**：0.3.0（`versionCode` 300）｜ 上游基线 `dsh-v0.3.0-rc.5` ｜ Node **v26.13.0** ｜ 无 JIT（`compat` 默认，侧载无需受限权限）
+- **版本**：0.4.0（`versionCode` 400）｜ 上游基线 `dsh-v0.4.0-rc.1` ｜ Node **v26.13.0** ｜ 无 JIT（`compat` 默认，侧载无需受限权限）
 - **运行时来源**：ohpm 中央仓 `@fellow99/node-bridge`（ArkTS 组件库，NAPI bootstrap + dlopen + node::Start）+ `@fellow99/node-runtime@26.13.0`（`libnode.so`，SHA-256 锁定 by `runtime.lock.json`）
 - **适配原则**：上游**零补丁** —— `ohos` profile + 一个 bundle 层 + seam 插件 + 六个经审计垫片
 
@@ -108,7 +108,7 @@
 - **签名面**：入库版 `build-profile.json5` 的 `signingConfigs` 必须为 `[]`（材料由 hvigorfile.ts
   从 `signing.<SIGN_MODE>.local.json` 或环境变量仅内存注入）。曾误提交本地调试材料，CI 守门步
   grep `"signingConfigs": []`，命中才继续。
-- **CI 克隆兄弟工程**：`../deepseek-harness`（tag `dsh-v0.3.0-rc.5`，CI 内先构建
+- **CI 克隆兄弟工程**：`../deepseek-harness`（tag `dsh-v0.4.0-rc.1`，CI 内先构建
   `build:lib:host`/`build:lib:client`/`build:web` 再装配载荷）、`../dsh-market`（tag `v1.88.11`，
   `npm ci && npm run build`）。
 - **工具链**：`ErBWs/setup-ohos@v2`（6.1.1.280）+ Node 24（PATH 末尾夺回优先）+ pnpm 11.28.5 +

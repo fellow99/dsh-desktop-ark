@@ -23,7 +23,7 @@ concurrency:
 
 env:
   # 上游 dsh 钉版（与 verify-upstream.mjs 的 EXPECTED_TAG 同源）
-  DSH_TAG: dsh-v0.3.0-rc.5
+  DSH_TAG: dsh-v0.4.0-rc.1
   # dsh-market 钉版（assemble-payload.mjs 内 DSH_MARKET_VERSION=1.88.11 同源断言）
   MARKET_TAG: v1.88.11
 
